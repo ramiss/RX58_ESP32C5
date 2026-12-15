@@ -11,8 +11,9 @@ bench results, dead ends and lessons. For using the receiver, see the
 |---|---|---|
 | A | Bench-test stock esp-sdr: channel coverage 5645-5945 MHz, gain/overload, snapshot rate | **Done 2026-10-09** (bench tool `tools/phase_a`, not published) |
 | B0 | IQ loopback pad test (18-GPIO map on a bare XIAO) | **Done 2026-10-16**: all candidates pass, zero errors in a 9-min soak; the negative control fails as it must |
-| B1 | SPI interface datasheet: legacy RX5808 emulation + multi-channel extension | **Done** (v0.9 draft 2026-10-16, now v0.9.8) |
+| B1 | SPI interface datasheet: legacy RX5808 emulation + multi-channel extension | **Done** (v0.9 draft 2026-10-16, now v0.9.9) |
 | C3 | RSSI curve matched to real RX5808s | **Done 2026-10-18**: antenna required; gain 51; filter R1 1.5 kΩ |
+| C4 | RF bench: R6 re-check, near/far, race power, no-antenna lap timing, soak | **Done 2026-10-23** (firmware 0.9, bench tool `tools/rf_steps`) |
 | B2 | Multi-channel hop engine: up to 8 channels at ~1 kHz each | **Done 2026-10-17**: 1061 Hz per channel on R1-R8, max gap 1.1 ms (`-e hop`, bench tool `tools/phase_b`) |
 | B3 | RX5808-mode RSSI -> PWM RSSI pin | **Done 2026-10-17** (mode without video): 10-bit snapshots, 4360 readings/s, tune-to-valid 0.35 ms |
 | C1 | Legacy SPI slave: RX5808 frames at any speed, register read-back | **Done 2026-10-18**: 18/18 bench checks, RC filter checked, unmodified FPVRaceOne times laps |
@@ -239,6 +240,57 @@ bench test host.
   specifies. Check (VTX off): the floor reads -46.1 / -46.6 / -45.9 at gains
   60 / 57 / 54 (was a 5.4 dB spread), -44.3 at 51, -43.4 at 48.
 
+## Phase C4: RF bench (2026-10-23)
+
+Firmware 0.9 (the first release, flashed with the released flasher), gain
+51. Tool: `tools/rf_steps/rf_steps.py` (one recording per VTX position; the
+C5's stream, its RSSI pin through the C6 test host, an FPVRaceOne's USB
+RSSI). VTXs: a Mach 3 (analog) and a DJI O4 air unit (20 MHz digital). In
+an office with Wi-Fi: readings at a fixed spot drift ~5 dB over minutes,
+and moving a VTX 20 cm (8 in) changes a channel's level by up to 10-15 dB.
+
+- **R6 offset (Phase A) closed.** VTX off, multi-channel R1-R8: R6 floor
+  -44.6 to -44.9 dBFS over three power cycles, every channel within
+  0.5 dB of its own reading per boot, no clipping. With a VTX at 3 m, R5
+  led R6 by 10-15 dB at one spot and trailed it by 10 dB 20 cm (8 in)
+  away: multipath, not the channel.
+- **Near/far (with the antenna).** Far Mach 3 on R1 at ~-25 dBFS; the O4
+  on its channel 2 (centred near 5710 MHz, 52 MHz above R1). Each step
+  paired with an O4-off control at the same spot, because the person and
+  the O4's body near the receiver moved R1 by up to 9 dB on their own.
+  Multi-channel mode: the O4 costs R1 ~2 dB at 4 in, ~1 dB at 40 in, and
+  lifts the floor of uncovered slots ~2 dB at 4 in; on its channel 6
+  (lands on R7) it costs R1 nothing. RX5808 mode on R1 beside an
+  FPVRaceOne: -0.7 dB (C5) and -1.3 dB (FPVRaceOne) at 12 in, about the
+  same at 4 in. Gain 41 instead of 51 at 4 in removed the clipping on the
+  O4's slots but not R1's loss, and raised the floor 7 dB: the overload is
+  ahead of the gain stage, so the default stays 51.
+- **The O4 in standby** (goggles linked, not armed) sent only short bursts
+  (~1% duty) spread over 5710-5830 MHz; it transmitted continuously only
+  after its power was set and the link came up, and fell back to bursts at
+  times. Check a digital VTX is really transmitting (multi-channel scan)
+  before reading a near/far step.
+- **Race power (600 mW, with the antenna).** Walked from the receiver
+  through a thick wall to 30 ft and back: the C5 clipped for roughly the
+  nearest 60% of the path and read -6 to -2 dBFS (12-16 dB below clip) at
+  30 ft; the FPVRaceOne saturated over the same stretch.
+- **No antenna (lap timing).** 25 mW: floor from ~10 ft, 0.50 V at 24 in,
+  0.63 V at 12 in, 0.70 V at 6 in, 0.77 V at 2 in (pin = curve within
+  5 mV). 600 mW: 0.65 V at 10 ft, 0.82 V at 24 in, 0.98 V at 6 in, 0.94 V
+  at 2 in, never clipped. The FPVRaceOne (an RX5808 with no antenna)
+  still saw 25 mW to ~20 ft and was saturated from 12 in (25 mW) and from
+  10 ft (600 mW). The 2026-10-18 README values for the antenna-less C5
+  were computed and too optimistic (0.56 V at 1-2 m: measured, the floor).
+- **60-minute soak** (`spi_host.py soak`, Mach 3 on R3 at 25 mW ~10 ft
+  away, with the antenna; mode switch every 30 s, PEAKS at 4 MHz, INFO and
+  legacy write/read-back): 45,981 polls, 0 CRC, sequence, INFO, mode or
+  legacy errors, 0 restarts, 0 snapshot fails, no bus faults; worst
+  reading gap 5.5 ms (the legacy-read pause), worst mode switch 0.94 ms.
+  Flagged by the script but not receiver faults: 215 polls (0.5%) where the
+  VTX slot was not on top or fell below -35 dBFS, in bursts (up to 37 in
+  one minute) as the room's signal faded, and 29 replies lost by the C6
+  test host's own console.
+
 ## Flashing: why uploads avoid esptool's USB reset (2026-10-16)
 
 With ESP-IDF 6.0.2 firmware running, esptool's DTR/RTS reset of the USB
@@ -286,7 +338,8 @@ ladder (240 R .. 8.2 k) summed onto one VIDEO node.
 - The I/Q path and the PHY routines are undocumented. An Espressif PHY
   library update or chip revision can break them: the IDF version is pinned
   (6.0.2, libphy SHA-256 as C5VRX verifies).
-- Close-range overload at the gate (Phase A); the distance where clipping
-  starts at race power, and the near/far case with two VTXs, are still to be
-  measured.
+- Close-range overload at the gate: with the antenna, 600 mW clips the
+  receiver across most of a room (C4). Without it, nothing clipped on the
+  bench. Near/far with one close digital quad cost ~2 dB (C4); several
+  close quads at race power are still untested (track).
 - The receiver takes over the radio: no Wi-Fi on the receiver chip.
