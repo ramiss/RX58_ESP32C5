@@ -5,7 +5,7 @@ replacement for the **RX5808** 5.8 GHz FPV receiver module, plus a
 **multi-channel mode** that measures up to **8 channels at once** (about  
 1,000 readings per second each) from one receiver - for lap timing or as a spectrum analyzer.  
   
-Need an RX5808 drop in replacement with ESP32C5 functionality? Order your own ESP32C5 RX5808 carrier board (PCB only) from PCBWay here: [https://www.pcbway.com/project/shareproject/ESP32C5_RX5808_Carrier_Board_6a2625f3.html](https://www.pcbway.com/project/shareproject/ESP32C5_RX5808_Carrier_Board_6a2625f3.html)
+Order the RX5808 pin for pin carrier board from PCBWay here (PCB Only. Capacitors and resistors listed on the PCBWay page, as well as below): [https://www.pcbway.com/project/shareproject/ESP32C5_RX5808_Carrier_Board_6a2625f3.html](https://www.pcbway.com/project/shareproject/ESP32C5_RX5808_Carrier_Board_6a2625f3.html)
 
 *   **Legacy hosts need no changes.** The C5 speaks the RX5808's 3-wire bus  
     and drives an analog RSSI pin; an unmodified FPVRaceOne tunes it and times  
