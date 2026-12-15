@@ -2,7 +2,7 @@
 
 **Datasheet for hosts of the ESP32-C5 RX5808 replacement receiver**
 
-Version 0.9.8 (draft), 2026-10-18. This document is licensed under
+Version 0.9.9 (draft), 2026-10-23. This document is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): anyone may
 implement this interface in host software under any license, including MIT.
 The receiver firmware itself is GPL-3.0-only and is a separate work.
@@ -548,23 +548,30 @@ are the same either way (default gain 51).
 | | With the antenna | Without the antenna |
 |---|---|---|
 | Sensitivity | Like an RX5808 | 30-40 dB lower |
-| Range at 25 mW (bench) | Like an RX5808 | Responds within about 1-2 m |
-| RSSI pin, quad at about 1-2 m (25 mW) | 1.06-1.19 V | about 0.56 V |
-| RSSI pin, quad at about 5 cm (25 mW) | 1.19 V (receiver clips) | about 0.80-0.85 V |
+| Range at 25 mW (bench) | Like an RX5808 | Responds within about 2-3 ft (0.6-0.9 m) |
+| RSSI pin, 25 mW quad at 24 in / 6 in / 2 in | 1.06-1.19 V (clips within about 5 cm) | 0.50 / 0.70 / 0.77 V |
+| RSSI pin, 600 mW quad at 10 ft / 24 in / 6 in / 2 in | 1.19 V (clips across most of a room) | 0.65 / 0.82 / 0.98 / 0.94 V |
 | RSSI pin, no signal | about 0.4 V | about 0.37 V |
 
 - **With the antenna** the pin follows an RX5808 (10.1). An RX5808 at race
   power saturates metres before the gate (about 1.08 V); the receiver
   resolves about 4 dB further.
 - **Without the antenna** a quad registers only near the gate and the RSSI
-  is still rising as it passes, so the maximum marks the pass rather than
-  the start of a plateau, and distant quads stay at the floor. Hosts must
-  calibrate lower thresholds (smaller swing; larger at higher VTX power)
-  and the gate must bring quads within about 1-2 m of the receiver at
-  25 mW.
+  is still rising as it passes (it did not clip at 600 mW, even at 2 in),
+  so the maximum marks the pass rather than the start of a plateau, and
+  distant quads stay at the floor. An RX5808 lap timer without an antenna
+  (FPVRaceOne) was saturated from 12 in at 25 mW and from 10 ft at 600 mW.
+  Hosts must calibrate lower thresholds (smaller swing; larger at higher
+  VTX power), and at 25 mW the gate must bring quads within about 2 ft of
+  the receiver.
+- **A second quad close by** (with the antenna): a 20 MHz digital VTX
+  4 in from the receiver, 52 MHz from the timed channel, lowered the timed
+  quad's reading by about 2 dB in multi-channel mode and by under 1.5 dB in
+  RX5808 mode (an RX5808 beside it: about 1.3 dB); on a distant channel,
+  nothing. The other slots' floors rose about 2 dB while it was that close.
 
-Values are bench measurements with one VTX; distances depend on VTX power,
-orientation and gate geometry.
+Values are bench measurements (2026-10-18 and 2026-10-23); distances
+depend on VTX power, orientation and gate geometry.
 
 ---
 
@@ -663,6 +670,7 @@ Use `snap_us` and the sequence number only to detect lost polls.
 | 0.9.6 | 2026-10-18 | Device renamed from RX5808-C5 to RX58_ESP32C5; no interface change (the identify word stays 0xC5009). Credits updated. |
 | 0.9.7 | 2026-10-18 | RSSI pin measured and matched to real RX5808 modules (10.1): ~0.4 V no signal, ~15 mV/dB, ~1.08 V at RX5808 saturation, ~1.19 V at the receiver's clip; full scale 1.32 V (filter R1 now 1.5 kΩ); source impedance ~1.6 kΩ. Antenna required (2.2). Default gain 51 (was 60). Digital RSSI (10.2) is now gain-compensated as already specified, referred to the input at gain index 60. |
 | 0.9.8 | 2026-10-18 | Antenna and lap timing (10.3): the antenna is optional; without it the receiver responds within about 1-2 m at 25 mW, which lap timers may prefer. No interface change. |
+| 0.9.9 | 2026-10-23 | 10.3 measured instead of computed: without the antenna the receiver responds within about 2-3 ft at 25 mW (0.50 V at 24 in, 0.77 V at 2 in) and does not clip at 600 mW (0.65 V at 10 ft, 0.98 V at 6 in). A second quad 4 in away on an adjacent channel costs the timed quad about 2 dB. No interface change. |
 
 ---
 

@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "RX58_ESP32C5")(type "KiCad")(uri "${KIPRJMOD}/RX58_ESP32C5.pretty")(options "")(descr "RX58_ESP32C5 board parts"))
+)

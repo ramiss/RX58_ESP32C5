@@ -29,3 +29,9 @@ phase_a
 !/tools/make_wiki.py
 # Generated wiki pages (CI publishes them: .github/workflows/wiki.yml)
 /docs/wiki/
+# KiCad per-user state, backups and locks
+hardware/**/*.kicad_prl
+hardware/**/*-backups/
+hardware/**/fp-info-cache
+hardware/**/*.lck
+hardware/**/~*
