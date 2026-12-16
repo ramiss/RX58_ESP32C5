@@ -11,7 +11,7 @@
 #include "esp_err.h"
 #include "regs.h"
 
-#define RX_FW_VERSION      0x0009     // 0.9 (INFO bytes 4-5)
+#define RX_FW_VERSION      0x000B     // 0.11 (INFO bytes 4-5)
 // Forced RX gain index.  With the antenna fitted, 51 keeps the receiver's
 // sensitivity (within 1 dB of 60: its noise floor falls with the gain down to
 // ~51) and leaves ~9 dB of headroom above where a real RX5808 saturates
@@ -25,7 +25,7 @@
 
 // What one receiver_step() produced, for the bench stream.
 typedef struct {
-    uint8_t mode;                     // MODE_RX5808 or MODE_MULTI
+    uint8_t mode;                     // MODE_RX5808, MODE_MULTI or MODE_SCAN (no readings in r[])
     uint8_t n;                        // readings in r[]
     uint32_t t0_us;                   // step start (esp_timer, low 32 bits)
     struct {

@@ -32,11 +32,14 @@ typedef struct {
 esp_err_t bus_init(void);
 
 // Fast readout (datasheet 8): the builder fills buf (BUS_BLOCK_MAX bytes)
-// with block n and returns its length; 0 = no such block. It runs in the
-// SPI interrupt when a READ_SELECT request arrives.
+// for the READ_SELECT value `select` (block in bits 0-6, READ_REARM, page in
+// bits 8-15; regs.h) and returns its length; 0 = no such block. It runs in
+// the SPI interrupt when a READ_SELECT request arrives. A re-arm of a block
+// in paged_mask (bit n = block n) calls the builder again (a page of the
+// same snapshot); a re-arm of any other block resends the last bytes.
 #define BUS_BLOCK_MAX 64
-typedef size_t (*bus_block_builder_t)(unsigned block, uint8_t *buf);
-void bus_set_block_builder(bus_block_builder_t fn);
+typedef size_t (*bus_block_builder_t)(uint32_t select, uint8_t *buf);
+void bus_set_block_builder(bus_block_builder_t fn, uint32_t paged_mask);
 // Frames go into the register file from the SPI driver's interrupt; kept
 // as a hook for the radio task (no-op).
 void bus_poll(void);

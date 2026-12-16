@@ -2,7 +2,7 @@
 
 **Datasheet for hosts of the ESP32-C5 RX5808 replacement receiver**
 
-Version 0.9.9 (draft), 2026-10-23. This document is licensed under
+Version 0.11 (draft), 2026-12-15. This document is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): anyone may
 implement this interface in host software under any license, including MIT.
 The receiver firmware itself is GPL-3.0-only and is a separate work.
@@ -39,13 +39,14 @@ it behave like an RX5808 5.8 GHz FPV receiver module. A host that already
 drives an RX5808 over its 3-wire bus and reads its analog RSSI pin works
 without changes.
 
-The receiver has three modes:
+The receiver has four modes:
 
 | Mode | What it does | RSSI pin | Video pin |
 |---|---|---|---|
 | **RX5808 mode** (default) | Receives one channel continuously, like an RX5808, with full-range RSSI (thousands of readings per second) | That channel | Blanked |
 | **Video mode** (extension) | Receives one channel with composite video out | That channel, reduced accuracy [TBV] | Composite video (CVBS) |
 | **Multi-channel mode** (extension) | Hops between up to 8 channels, about 1000 readings per second on each | One selected channel | Blanked |
+| **Band-scan mode** (extension) | Sweeps a frequency range on its own (5181-5945 MHz in 2 MHz bins by default) and keeps each bin's peak and mean for the host to read as a spectrum (9.4) | No-signal level | Blanked |
 
 Video and full-range RSSI cannot share the C5's capture hardware, so video
 is its own mode. Lap-timing hosts need no video and use RX5808 mode; goggle
@@ -54,7 +55,7 @@ and video-diversity hosts select video mode (7.2).
 Every power-on starts in RX5808 mode. A host that wants another mode
 requests it as soon as it has found the receiver; the switch happens in
 place, without a restart, and the host confirms it by reading INFO
-(7.4). RX5808 and multi-channel mode switch within about 10 ms.
+(7.4). RX5808, multi-channel and band-scan mode switch within about 10 ms.
 
 Multi-channel mode is time-multiplexed, not simultaneous: the receiver sees
 one channel at a time and visits each in turn, roughly every millisecond.
@@ -194,7 +195,7 @@ As on a real RX5808 the step is 2 MHz: an even frequency lands 1 MHz low
 | Range | Behaviour |
 |---|---|
 | 5645-5945 MHz (all FPV bands except L) | Tuned and verified |
-| 5180-5644 MHz | Tuned; outside FPV use [TBV] |
+| 5180-5644 MHz | Tuned (real signals seen there in band scans); outside FPV use. Level assumed flat within a few dB; not verified with a VTX |
 | Outside 5180-5945 MHz | Stored; the receiver stays on its previous frequency |
 
 **Worked example, 5658 MHz (RaceBand R1):** tf = 2589, N = 80, A = 29,
@@ -318,17 +319,38 @@ a sub-register number and a 16-bit value:
 
 | Sub | Name | Value | Meaning |
 |---|---|---|---|
-| 0x0 | MODE | 0-2 | 0 = RX5808 mode, 1 = multi-channel mode, 2 = video mode. The receiver switches in place, without restarting, keeping every register and slot setting: **RX5808 <-> multi-channel within 10 ms** (measured under 1 ms); into or out of video mode up to 2 s [TBV]. During the switch the RSSI pin holds its floor level and INFO reports the switch (9.1); the switch is confirmed when INFO reports the new mode with no switch in progress (7.4). Writing the mode already in use does nothing. **Every power-on starts in RX5808 mode** (7.4). |
-| 0x1-0x8 | SLOT1_MHZ ... SLOT8_MHZ | 0 or 5180-5945 | Frequency of slot *n* in MHz (exact, no 2 MHz step); 0 = slot off. Takes effect at the next hop cycle. |
+| 0x0 | MODE | 0-3 | 0 = RX5808 mode, 1 = multi-channel mode, 2 = video mode, 3 = band-scan mode (9.4). The receiver switches in place, without restarting, keeping every register, slot and scan setting: **between RX5808, multi-channel and band-scan mode within 10 ms** (measured under 1 ms for RX5808 <-> multi-channel); into or out of video mode up to 2 s [TBV]. During the switch the RSSI pin holds its floor level and INFO reports the switch (9.1); the switch is confirmed when INFO reports the new mode with no switch in progress (7.4). Writing the mode already in use does nothing. **Every power-on starts in RX5808 mode** (7.4). |
+| 0x1-0x8 | SLOT1_MHZ ... SLOT8_MHZ | 0 or 5180-5945 | Frequency of slot *n* in MHz (exact, no 2 MHz step); 0 = slot off. Takes effect at the next hop cycle. Moving an active slot to another frequency clears that slot's peak, latest reading and smoothing history: the first PEAKS interval after the write contains only readings at the new frequency (9.2). |
 | 0x9 | RSSI_PIN_SLOT | 1-8 | The slot whose RSSI drives the analog pin in multi-channel mode. Default 1. |
 | 0xA | GAIN | 0, or 1-83 | 0 = firmware default (51). 1-83 forces that receiver gain index. Lower values avoid overload with a quad very close to the receiver. |
-| 0xB | READ_SELECT | 0-3, or 0x80 + n | *n*: snapshot block *n* for the next frame, which must be its readout frame (section 8). 0x80 + *n*: re-arm the last snapshot for one more readout frame, without taking a new one (a retry that keeps a PEAKS interval intact). |
+| 0xB | READ_SELECT | 0-3, 0x80 + n, or 0x83 + page × 256 | *n*: snapshot block *n* for the next frame, which must be its readout frame (section 8). 0x80 + *n*: re-arm the last snapshot for one more readout frame, without taking a new one (a retry that keeps a PEAKS interval intact). Block 3 is paged: 0x83 + (page << 8) arms that page of the same snapshot (9.4). |
 | 0xC | OPTIONS | bit field | Bit 0: smoothing (median of 3, 1 = on, default on). Others reserved, write 0. |
-| 0xD-0xE | Reserved | 0 | |
+| 0xD | UPDATE | 0xB007 or 0 | 0xB007: restart into firmware update mode (7.5). 0, in update mode: leave it (restart into RX5808 mode). Other values are ignored, so a stray write can't start an update. |
+| 0xE | SCAN | parameter | Band-scan setting: D15-D12 = parameter, D11-D0 = value (table below). |
 | 0xF | NOP | any | Does nothing |
 
 In multi-channel mode, a legacy 0x01 write sets the frequency of the
 RSSI_PIN_SLOT slot, so the RSSI pin keeps following the host's tuning.
+
+**SCAN parameters** (sub 0xE). Frequencies are written as MHz - 5000.
+Values out of range are ignored. They can be written in any mode and are
+kept across mode switches; power-on restores the defaults.
+
+| Parameter (D15-D12) | Name | Value (D11-D0) | Default |
+|---|---|---|---|
+| 0 | START | first bin, MHz - 5000: 180-945 | 181 (5181 MHz) |
+| 1 | END | last bin, MHz - 5000: 180-945 | 945 (5945 MHz) |
+| 2 | STEP | bin spacing in MHz: 1-16 | 2 |
+| 3-15 | Reserved | | |
+
+The bins are START, START + STEP, ... up to END, rounded down onto that
+grid (an END below START gives one bin). That is at most 766 bins (1 MHz
+steps); the default is 383. Any change takes effect at once: the sweep
+starts again from START, the current interval is emptied, and the next
+Block 3 snapshot reports it as missed (9.4).
+
+**Example: scan 5645-5945 MHz in 4 MHz steps.** Data = 0xE0000 |
+(0 << 12) | 645, then 0xE0000 | (1 << 12) | 945, then 0xE0000 | (2 << 12) | 4.
 
 **Example: enter multi-channel mode.** Address 0xE, write, data 0x00001:
 
@@ -347,9 +369,11 @@ A read of register 0x0E (section 5) returns:
 |---|---|
 | D19-D12 | 0xC5 (identify byte) |
 | D11-D8 | Protocol major version (0) |
-| D7-D0 | Protocol minor version (9 for this document) |
+| D7-D0 | Protocol minor version (11 for this document) |
 
-So version 0.9 returns **0xC5009**. A real RX5808 does not drive DATA; with
+So version 0.11 returns **0xC500B** (0.9 returned 0xC5009). Match the
+identify byte (`(value >> 12) == 0xC5`), not the whole word, and check the
+version only for the features it adds. A real RX5808 does not drive DATA; with
 a pull-up the host reads 0xFFFFF, and without one an undefined value that
 won't match. Hosts should only use the extension after a matching identify.
 
@@ -357,13 +381,13 @@ won't match. Hosts should only use the extension after a matching identify.
 
 **Every power-on starts in RX5808 mode**, with every setting at its
 default: the RTC6715 registers (section 4), GAIN, OPTIONS, READ_SELECT,
-and the slots (slot 1 follows register 0x01, slots 2-8 off, RSSI_PIN_SLOT
-1). Nothing is kept across power cycles, so a receiver moved from one host
-to another always starts as a plain RX5808, and legacy hosts never see
-another mode.
+the slots (slot 1 follows register 0x01, slots 2-8 off, RSSI_PIN_SLOT
+1) and the SCAN parameters. Nothing is kept across power cycles, so a
+receiver moved from one host to another always starts as a plain RX5808,
+and legacy hosts never see another mode.
 
-Mode switches happen in place, without a restart. RX5808 mode and
-multi-channel mode share the same receiver path, so switching between them
+Mode switches happen in place, without a restart. RX5808, multi-channel
+and band-scan mode share the same receiver path, so switching between them
 is quick (within 10 ms; measured under 1 ms); video mode uses different hardware and
 takes longer (up to 2 s [TBV]). A 0x0F reset write (section 4.3) does not
 change the mode.
@@ -386,6 +410,55 @@ change the mode.
 RX5808 mode. A host in another mode notices this in the PEAKS block (the
 sequence number starts again: the first snapshot after power-on is 1) or by
 reading INFO, and repeats steps 2-4.
+
+### 7.5 Firmware update mode
+
+The receiver's firmware can be updated over Wi-Fi without unplugging it.
+In **update mode** the C5 stops receiving and runs a Wi-Fi access point
+instead:
+
+| | |
+|---|---|
+| Network | `RX58-XXXX` (XXXX = end of the C5's MAC address), 2.4 GHz |
+| Password | `rx58update` (WPA2) |
+| Page | http://192.168.4.1 (phones usually open it by themselves) |
+| File | the release's `RX58_ESP32C5-firmware.bin` (not the merged image) |
+
+The page checks the file, writes it to the other of the two firmware slots
+and restarts into it. If the new firmware fails before its first RSSI
+readings, the C5 goes back to the previous one on its next restart.
+
+**Entering update mode:**
+
+- **Host:** EXT UPDATE = 0xB007 (7.2). The C5 restarts into update mode
+  (about 1 s).
+- **Legacy hosts:** power the receiver on (or press the XIAO's RESET
+  button) four times in a row, each time within 5 s of the last. A
+  brown-out or crash restart doesn't count.
+
+**Leaving it:** after a successful update (restart into the new firmware),
+from the page, with EXT UPDATE = 0 from the host, or by itself after 10
+minutes without an upload. In every case the C5 restarts into RX5808 mode
+as at power-on (7.4).
+
+**The bus in update mode:** register writes are stored and reads answer as
+usual, and the identify read works. INFO (block 0) reports mode 4 (update),
+flags bit 1 set (RSSI not valid), the update's state in byte 10 and its
+progress in bytes 12-13 (9.1). The other blocks are empty: their readout
+reads as all ones and fails the CRC. The analog RSSI pin holds the
+no-signal level (about 0.37 V).
+
+**A host that offers updates:**
+
+1. Check INFO capability bit 4 (update) after detecting the C5 (12.1).
+2. Write EXT UPDATE = 0xB007. Tell the user the network name prefix and
+   password.
+3. Read INFO every second or so. Within a few seconds it reports mode 4;
+   show the state and progress. (Update mode is reported in INFO only;
+   it can't be selected with MODE.)
+4. When INFO reports state 4 (done), or the C5 stops answering and comes
+   back in RX5808 mode, read the new firmware version from INFO and apply
+   the host's mode and settings again (7.4).
 
 ---
 
@@ -420,6 +493,10 @@ snapshot again (for example after a CRC error), send READ_SELECT = 0x80 + *n*
 and another readout frame: the C5 sends the same bytes without taking a new
 snapshot, so a PEAKS interval is not reset by the retry.
 
+**Paged blocks** (Block 3, 9.4) are longer than one frame. READ_SELECT = 3
+takes the snapshot and arms page 0; READ_SELECT = 0x83 + (page << 8) arms
+another page of the same snapshot, and is also its retry.
+
 ```
          request (write, READ_SELECT=1)        readout frame
 SELECT ‾\________________________/‾‾‾ >=50us ‾\__ >=20us __________________/‾‾
@@ -445,14 +522,14 @@ discard a block whose CRC does not match, and may read it again (see above).
 | 0 | 1 | 0xC5 (identify) |
 | 1 | 1 | Protocol major version |
 | 2 | 1 | Protocol minor version |
-| 3 | 1 | Capabilities: bit 0 video, bit 1 multi-channel, bit 2 fast readout, bit 3 legacy read-back |
+| 3 | 1 | Capabilities: bit 0 video, bit 1 multi-channel, bit 2 fast readout, bit 3 legacy read-back, bit 4 firmware update (7.5), bit 5 band scan (9.4) |
 | 4 | 2 | Firmware version (major × 256 + minor) |
-| 6 | 1 | Current mode (0 RX5808, 1 multi-channel, 2 video). 0 after every power-on (7.4). |
-| 7 | 1 | Flags: bit 0 powered down, bit 1 tuning or mode switch in progress (RSSI not valid), bit 2 receiver overload seen since the last INFO read |
-| 8 | 2 | RX5808 and video mode: tuned frequency in MHz. Multi-channel mode: RSSI-pin slot's frequency. |
-| 10 | 1 | Active slot mask (bit *n*-1 = slot *n* on) |
-| 11 | 1 | Gain index in use |
-| 12 | 2 | Readings per second per active slot (multi-channel), or block-power rate (RX5808 mode) |
+| 6 | 1 | Current mode (0 RX5808, 1 multi-channel, 2 video, 3 band scan, 4 update). 0 after every power-on (7.4). |
+| 7 | 1 | Flags: bit 0 powered down, bit 1 tuning or mode switch in progress (RSSI not valid; always set in update mode), bit 2 receiver overload seen since the last INFO read |
+| 8 | 2 | RX5808 and video mode: tuned frequency in MHz. Multi-channel mode: RSSI-pin slot's frequency. Band-scan mode: the first bin's frequency (START). Update mode: 0. |
+| 10 | 1 | Active slot mask (bit *n*-1 = slot *n* on). Band-scan mode: Block 3 page count. Update mode: the update's state: 0 waiting for a phone/PC to join, 1 joined, 2 receiving the file, 3 checking it, 4 done (restarting into the new firmware), 0xFF last upload failed (waiting for another) |
+| 11 | 1 | Gain index in use (update mode: 0) |
+| 12 | 2 | Readings per second per active slot (multi-channel), or block-power rate (RX5808 mode). Band-scan mode: bin readings per second (pass time = bins / this). Update mode: upload progress, 0-1000 (tenths of a percent) |
 | 14 | 2 | CRC-16 |
 
 ### 9.2 Block 1: PEAKS (10 + 6 × n + 2 bytes)
@@ -468,7 +545,7 @@ before the snapshot it occurred, and the latest reading.
 | 6 | 1 | Slot mask: which slots follow, in ascending order |
 | 7 | 1 | Valid mask: bit *n*-1 set = slot *n* had at least one reading in the interval |
 | 8 | 1 | Clipped mask: bit *n*-1 set = slot *n* was overloaded (clipped) in the interval |
-| 9 | 1 | Flags: bit 0 readings were missed in this interval (mode switch or retune) |
+| 9 | 1 | Flags: bit 0 readings were missed in this interval (mode switch or retune; see "Retunes" below) |
 | 10 + 6k | 2 | Slot *k*: peak RSSI (section 10.2), 0 if no reading |
 | 12 + 6k | 2 | Slot *k*: `age_us`, time from the first reading equal to the peak to the snapshot; 0xFFFF = 65.5 ms or more |
 | 14 + 6k | 2 | Slot *k*: latest RSSI |
@@ -484,15 +561,89 @@ synchronisation is needed (section 12.3).
 In RX5808 mode the block has one slot (mask 0x01) carrying the tuned
 channel's peak over the interval.
 
+**Retunes (multi-channel mode).** When a SLOTn write (or a legacy 0x01
+write that moves the RSSI-pin slot) gives an active slot a new frequency,
+that slot's peak, latest reading and smoothing history are cleared where the
+new frequency takes effect, and flags bit 0 is set for that interval.
+Guarantee: **the first PEAKS interval after a SLOTn write contains only
+readings at the new frequency.** If the snapshot comes before the receiver
+has applied the write, the slot is reported with no reading (valid bit
+clear, peak 0) and flags bit 0 set. Other slots are not touched. (Firmware
+before 0.11 kept the old peak; hosts that must also support it can drop the
+first interval after a retune.)
+
 ### 9.3 Block 2: REGS (50 bytes)
 
 Registers 0x00-0x0F as 16 × 3 bytes, little-endian, the 20-bit value in
 the low bits, followed by the CRC-16.
 
-### 9.4 Block 3: reserved for a band-occupancy scan (future)
+### 9.4 Block 3: SCAN (band-scan mode, 64-byte pages)
 
-A readout of an unimplemented block returns 0xFF bytes with a CRC that will
-not match.
+In band-scan mode (MODE = 3) the receiver sweeps the SCAN range (7.2) on
+its own, bin after bin, and starts again at START after END. For each bin
+it keeps the **peak** and the **mean** of every reading in the current
+**interval**. Each READ_SELECT = 3 request ends the interval (the
+snapshot) and starts a new one, the same way PEAKS does (9.2). The host
+then reads the snapshot page by page:
+
+- **READ_SELECT = 3:** take the snapshot, arm page 0.
+- **READ_SELECT = 0x83 + (page << 8):** arm that page of the same snapshot.
+  This is also the retry after a CRC error, for page 0 too. The interval
+  keeps running meanwhile, so reading the pages never loses readings.
+
+Outside band-scan mode, and for a page past the last, the readout reads as
+0xFF bytes (CRC fails).
+
+**Page layout** (always 64 bytes):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | Sequence number, +1 per snapshot (1 = the first after entering band-scan mode) |
+| 2 | 1 | Page number |
+| 3 | 1 | Page count (pages = ceil(bins / 26); 383 bins = 15 pages) |
+| 4 | 2 | Frequency of this page's first bin, MHz |
+| 6 | 1 | STEP, MHz |
+| 7 | 1 | Bins on this page (26, fewer on the last page) |
+| 8 | 1 | Complete passes over the whole range in this interval (stops at 255) |
+| 9 | 1 | Flags: bit 0 readings were missed (the range or mode changed in this interval, so not every bin covers it all), bit 1 a reading clipped somewhere in the interval, bit 2 first snapshot since band-scan mode was entered |
+| 10 + 2k | 1 | Bin *k*: peak |
+| 11 + 2k | 1 | Bin *k*: mean |
+| 62 | 2 | CRC-16 over bytes 0-61 |
+
+Bin *k* of page *p* is at frequency START + (26 × *p* + *k*) × STEP. Bins past
+the last (on the last page) read 0.
+
+**Bin values:** 0.25 dB per count, input-referred like section 10.2:
+`dBFS = -55 + count / 4` (count 1-255; **0 = no reading in the interval**).
+The noise floor reads about **count 10-20** (about -52 dB on this scale)
+with the narrow bins below. A strong signal tops out at 255 (+8.75 dB),
+just under where the receiver clips at the default gain (+9 dB, 10.2).
+Flags bit 1 tells you whether it did. The mean is taken over the dB
+values, the peak is the highest single reading. Readings are not smoothed
+(one bin is revisited only once per pass). Measured: floor count 13-15
+(about -51.5 dB); a VTX on 5732 MHz read within 1.5 dB of the RSSI meter.
+Verified with a VTX across 5665-5905 MHz (each channel the strongest bin
+within 1 MHz, 41-52 dB above the floor); below that the scan shows real
+signals and the level is assumed flat within a few dB.
+
+**What one bin measures.** Each reading is one snapshot: the receiver tunes
+10 MHz below the bin, takes 512 samples at 80 MS/s (6.4 µs), and measures
+the power in a 32-point Hann-window DFT bin at the bin frequency:
+
+- **Noise bandwidth about 3.75 MHz, about 5 MHz wide at -6 dB**, with
+  nulls 5 MHz either side. At the default 2 MHz step neighbouring bins
+  overlap a little, so a narrow carrier shows in 2-3 bins. A 20 MHz-wide
+  analog FPV signal spans about 10 bins.
+- **A steady carrier reads the same level as on the RSSI meter (10.2).**
+  Wide signals and the noise floor read about 6 dB lower, because the RSSI
+  meter's bin is 4 times wider (15 MHz).
+- The other image of the mixer (20 MHz below the bin) is rejected by about
+  38 dB, so a very strong transmitter can show a weak echo 20 MHz away.
+
+**Timing** (11): 0.156 ms per bin (6,400 bins/s measured), so a 383-bin
+pass takes 60 ms. INFO bytes 12-13 give bin readings per second. A host that polls at
+least one pass apart sees every bin in every snapshot (passes ≥ 1). Faster
+polls are allowed; bins the sweep hasn't reached yet read 0.
 
 ---
 
@@ -532,6 +683,7 @@ not match.
 | Typical values | no signal about 864 (−46); the receiver clips about 1,744 (+9) at the default gain |
 | Usable span | about 50 dB above the noise floor (measured, default gain) |
 | Mapping to absolute power | Not calibrated in dBm |
+| Band scan (9.4) | u8 counts on the same input-referred scale: level = −55 + count / 4 |
 
 Readings are comparable between slots of the same receiver and mode. The
 firmware compensates for its own gain (about 1.0 dB per gain index,
@@ -595,6 +747,10 @@ depend on VTX power, orientation and gate geometry.
 | RX5808 mode: readings per second | about 4,900 |
 | Multi-channel: readings per slot (8 slots) | about 1,050 per second (measured 1,035-1,095) |
 | Multi-channel: time between readings of one slot | about 1 ms, at most 2 ms (measured worst ~1.1 ms) |
+| MODE switch into or out of band-scan mode (in place) | <= 10 ms [TBV] |
+| Band scan: time per bin | 0.156 ms (6,400 bins/s measured: retune, 512-sample snapshot, fine meter) |
+| Band scan: one pass, defaults (383 bins) | 60 ms (measured 59.8 ms) |
+| Band scan: full readout, 15 pages | 7 ms at 4 MHz, 13 ms at 1 MHz (measured, request frames included); about 35 ms at 250 kHz |
 | Max bus clock | 4 MHz (writes and fast readout) |
 
 ---
@@ -608,6 +764,8 @@ depend on VTX power, orientation and gate geometry.
    protocol version xxx. Anything else means a real RX5808 (or nothing) -
    carry on as before.
 3. Optionally read block 0 (INFO) to learn capabilities and firmware version.
+   Check the capability bits (9.1) before using a feature: bit 5 = band
+   scan (0.11 and later), bit 4 = firmware update mode.
 
 ### 12.2 Single-pilot timing (unchanged hosts)
 
@@ -655,6 +813,38 @@ Use `snap_us` and the sequence number only to detect lost polls.
 - RotorHazard's 8-node shared-bus board can carry up to 8 RX58_ESP32C5
   receivers.
 
+### 12.5 Band scan (spectrum hosts)
+
+1. Detect the C5 (12.1) and check capability bit 5 (band scan).
+2. Optionally write the SCAN parameters (sub 0xE, 7.2): START, END, STEP.
+   The defaults cover 5181-5945 MHz in 2 MHz steps (383 bins).
+3. Write MODE = 3 and read INFO until it reports mode 3 with no switch in
+   progress. INFO byte 10 gives the page count.
+4. Every refresh (for example every 100-250 ms):
+   - Request READ_SELECT = 3. This freezes everything measured since the
+     last request and arms page 0. Wait 50 µs, then read 64 bytes.
+   - Read pages 1 to page_count - 1 with READ_SELECT = 0x83 | (p << 8),
+     one request and one 64-byte readout each.
+   - On a CRC error, re-arm the same page with 0x83 | (p << 8) and read
+     it again. The frozen snapshot doesn't change until the next
+     READ_SELECT = 3.
+   - Check that every page carries the same seq. A different seq means a
+     page of a later snapshot: start over from READ_SELECT = 3.
+5. Plot `peak` for occupancy (it holds short bursts and passing quads) and
+   `mean` for a steadier trace. A bin of 0 has no reading yet. Skip it.
+6. Flags: `missed` (bit 0) means the parameters or mode changed during the
+   interval; drop that snapshot. `clipped` (bit 1) means some reading
+   overloaded the receiver; the strongest peaks may read low.
+   `passes` = 0 means the interval was shorter than one sweep: some bins
+   are from the previous pass or empty, so poll more slowly.
+7. To leave, write MODE = 0 (RX5808) or 1 (multi-channel). The SCAN
+   parameters are kept until power-off.
+
+While scanning, the RSSI pin holds the no-signal level and PEAKS (block 1)
+reports no active slots (mask 0). Each bin is about 3.75 MHz wide (9.4),
+so a 20 MHz analog VTX shows as a hump several bins wide with the carrier
+on top, and a digital VTX shows as a flat plateau.
+
 ---
 
 ## 13. Revision history
@@ -671,6 +861,8 @@ Use `snap_us` and the sequence number only to detect lost polls.
 | 0.9.7 | 2026-10-18 | RSSI pin measured and matched to real RX5808 modules (10.1): ~0.4 V no signal, ~15 mV/dB, ~1.08 V at RX5808 saturation, ~1.19 V at the receiver's clip; full scale 1.32 V (filter R1 now 1.5 kΩ); source impedance ~1.6 kΩ. Antenna required (2.2). Default gain 51 (was 60). Digital RSSI (10.2) is now gain-compensated as already specified, referred to the input at gain index 60. |
 | 0.9.8 | 2026-10-18 | Antenna and lap timing (10.3): the antenna is optional; without it the receiver responds within about 1-2 m at 25 mW, which lap timers may prefer. No interface change. |
 | 0.9.9 | 2026-10-23 | 10.3 measured instead of computed: without the antenna the receiver responds within about 2-3 ft at 25 mW (0.50 V at 24 in, 0.77 V at 2 in) and does not clip at 600 mW (0.65 V at 10 ft, 0.98 V at 6 in). A second quad 4 in away on an adjacent channel costs the timed quad about 2 dB. No interface change. |
+| 0.10 | 2026-12-15 | Firmware update over Wi-Fi (7.5): EXT UPDATE (sub 0xD), or three quick power-ons for legacy hosts. INFO: capability bit 4, mode 3 (update) with state and progress. Identify is now 0xC500A; hosts should match the 0xC5 byte only. |
+| 0.11 | 2026-12-15 | Band-scan mode (EXT MODE = 3, 7.2): the C5 sweeps a range of 1 MHz-grid bins (default 5181-5945 MHz, 2 MHz steps) with a narrow 32-point meter (about 3.75 MHz per bin), set by the new SCAN parameter register (sub 0xE). Block 3 (9.4) returns per-bin peak and mean as 64-byte CRC'd pages; READ_SELECT carries a page number in bits 8-14 (section 8). Capability bit 5. Update mode moves to INFO mode 4 (it was 3 in 0.10), and the legacy-host trigger needs four quick power-ons instead of three (fewer accidental entries on USB-powered receivers). Multi-channel fix: a slot whose frequency changes starts empty, and the first PEAKS interval after the change holds only readings at the new frequency (9.2). Identify is now 0xC500B. |
 
 ---
 

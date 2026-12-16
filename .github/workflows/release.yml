@@ -124,10 +124,14 @@ jobs:
           # offsets.  `schema` lets an older flasher refuse a manifest it is too
           # old to understand.
           #
-          # Offsets MUST match partitions.csv (factory app at 0x10000).  "full"
-          # writes the merged image: right for a new, bricked or any board,
-          # since the receiver keeps no settings in flash.  The app image is
-          # published for anyone flashing by hand.
+          # Offsets MUST match partitions.csv (app slot ota_0 at 0x10000).
+          # "full" writes the merged image: right for a new, bricked or any
+          # board, since the receiver keeps no settings in flash; it also
+          # resets otadata, so the board boots ota_0 even after a Wi-Fi
+          # update ran from ota_1.  The app image is what the Wi-Fi update
+          # page takes (README "Updating over Wi-Fi"); flashing it by hand
+          # at 0x10000 alone is ignored after a Wi-Fi update (otadata still
+          # points at ota_1), so by hand flash the merged image.
           cat > release-assets/flash-manifest.json <<EOF
           {
             "schema": 1,
@@ -137,7 +141,7 @@ jobs:
             "version": "${{ steps.version.outputs.version }}",
             "tag": "${{ steps.version.outputs.tag }}",
             "layout": {
-              "id":           "c5-factory-300000",
+              "id":           "c5-ota-2x300000",
               "table_offset": "0x8000",
               "app_offset":   "0x10000",
               "app_size":     "0x300000"
@@ -156,7 +160,7 @@ jobs:
           ls -la release-assets/
 
           # Hard gate: an app bigger than its partition can't boot.
-          APP_SIZE=$((0x300000))     # factory partition in partitions.csv
+          APP_SIZE=$((0x300000))     # each app slot (ota_0, ota_1) in partitions.csv
           FW_BYTES=$(stat --printf "%s" "release-assets/$PRODUCT-firmware.bin")
           if [ "$FW_BYTES" -gt "$APP_SIZE" ]; then
             echo "::error::firmware.bin is $FW_BYTES bytes, exceeds the $APP_SIZE byte app partition"; exit 1

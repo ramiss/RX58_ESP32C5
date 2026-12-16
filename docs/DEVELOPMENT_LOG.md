@@ -19,6 +19,8 @@ bench results, dead ends and lessons. For using the receiver, see the
 | C1 | Legacy SPI slave: RX5808 frames at any speed, register read-back | **Done 2026-10-18**: 18/18 bench checks, RC filter checked, unmodified FPVRaceOne times laps |
 | C2 | Extension: EXT register, in-place mode switch, peak-hold, fast readout | **Done 2026-10-18**: 29/29 bench checks incl. readout at 4 MHz |
 | D | Video mode (C5VRX CVBS path) with gain-ranged 4-bit RSSI | On hold (user decision 2026-10-18: finish everything else first) |
+| E | Firmware update over Wi-Fi (update mode, two OTA slots, rollback) | **Done 2026-12-15** (firmware 0.11): four quick USB power-ons enter update mode; AP, page, upload, restart into the new slot and C1 18/18 on it all work. Rollback of a broken image not exercised |
+| F | Band scan for spectrum hosts (MODE 3, block 3 pages) + multi-channel slot-retune fix | **Done 2026-12-15** (firmware 0.11): C1 18/18, C2 37/37 incl. slot retune, scan 7/7, VTX verified 5665-5905 MHz |
 
 Key decisions:
 - **Modes (2026-10-17).** Video and full-range RSSI can't share the radio's
@@ -291,6 +293,92 @@ and moving a VTX 20 cm (8 in) changes a channel's level by up to 10-15 dB.
   one minute) as the room's signal faded, and 29 replies lost by the C6
   test host's own console.
 
+## Phase E: firmware update over Wi-Fi (2026-12-15)
+
+Bench-tested 2026-12-15 on firmware 0.11: four quick USB power-ons start
+update mode, a PC joins `RX58-XXXX` and loads the page, a 0.11 upload
+completes, the receiver restarts into the other slot and passes C1 (18/18).
+Not exercised: rollback of a broken image. Design (src/updater.c,
+datasheet 7.5):
+
+- **A separate boot.** The receiver's radio setup (promiscuous 5 GHz STA,
+  dump writer, forced gain) and a SoftAP can't share the radio, so a request
+  stops the dump writer and Wi-Fi, sets an RTC_NOINIT flag and restarts;
+  the next boot runs update mode instead of the receiver. The bus stays up
+  (INFO mode 4 with state and progress; it was mode 3 until 0.11 gave 3
+  to the band scan); the RSSI pin holds the floor.
+- **Triggers.** EXT UPDATE = 0xB007 (sub 0xD); console `W`; and for legacy
+  hosts four power-on/RESET boots each within 5 s of the last, counted in
+  NVS (three in 0.10; four from 0.11, user decision 2026-12-15, because a
+  USB-powered receiver gets replugged by accident). **Not the BOOT
+  button:** GPIO28 is an I/Q capture lane (capture_ring.c) driven by the
+  radio while receiving, so it can't be read. Brown-out, panic and watchdog
+  resets reset the count.
+- **Flash layout.** Two 3 MB slots (ota_0, ota_1) + otadata; nvs shrank to
+  16 KB. Boards on 0.9 need one USB flash. The merged image and pio uploads
+  write ota_data_initial.bin, so USB flashing always boots ota_0.
+- **Upload.** WPA2 AP `RX58-XXXX` / `rx58update` on 2.4 GHz ch 6, captive DNS,
+  a page at 192.168.4.1 that POSTs the raw `RX58_ESP32C5-firmware.bin`.
+  Checked before any flash write: image magic, chip ID ESP32-C5, app
+  description magic and project name (catches the merged image, a
+  bootloader and other projects). esp_ota_end checks the hash.
+- **Rollback.** CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE; the receiver marks a
+  new image valid at its first readings.
+- **To check on the bench:** the receive-only Wi-Fi settings
+  (static RX buffers 4, CERT_TEST, PLL_TRACK off) with a SoftAP; upload
+  speed; the boot counter's 5 s NVS write while the radio runs (gap in
+  readings?); phone captive-portal behaviour (Android, iOS).
+
+## Phase F: band scan + slot-retune fix (2026-12-15)
+
+The first host is FPV Scanner Plus (XIAO C6 BLE spectrum scanner). Design
+(datasheet 7.2, 9.4, 12.5):
+
+- **MODE 3 = band scan.** The receiver steps through START..END (1 MHz grid,
+  default 5181-5945 in 2 MHz steps = 383 bins), retuning once per bin with
+  the LO 10 MHz below, as in multi-channel mode. 16 bins per receiver step
+  (~2.5 ms), so mode/param changes and the console still run every few ms.
+- **Narrow meter.** The 8-tap Hann bin is ~15 MHz wide (fine for one pilot,
+  but it would blur a spectrum to ~20 MHz). Scan bins use a 32-tap Hann DFT
+  at the same ±fs/8 bin (`hop_measure_fine`): ~3.75 MHz noise bandwidth,
+  +12.04 dB offset so a CW tone reads the same as the RSSI meter. 512
+  samples per bin. The floor reads ~6 dB lower than RSSI.
+- **Values.** u8 = (rssi16 - 720) / 4, i.e. -55 dB + count/4 on the 10.2
+  scale; 0 = no reading. SCAN_OFFSET 720 comes from the measured RSSI floor
+  (~864, C3/C4) minus 6 dB for the 4x narrower bin: floor ~count 12, clip
+  ~255. The bench only confirms the floor lands at count 8-20; no new
+  calibration campaign.
+- **Accumulators.** Two sets of per-bin sum/peak/count with a generation tag,
+  so freezing (READ_SELECT = 3) in the SPI ISR is a swap and a gen bump,
+  no memset. Pages are built from the frozen set; READ_SELECT carries the
+  page in bits 8-14 and a re-arm rebuilds the page (other blocks keep the
+  old re-arm behaviour).
+- **Slot-retune fix** (docs/PROMPT_slot_retune_reset.md): apply_changes
+  clears only the retuned slot's peak and history at the hop boundary; PEAKS
+  also reports a slot whose register frequency the radio hasn't applied yet
+  as empty, with flags bit 0. Covered by the new 6c checks in `c2`.
+- **Update mode** moves to INFO mode 4; capability bit 5 = band scan;
+  identify 0xC500B.
+
+Bench, 2026-12-15 (office, Mach3 VTX a few feet away, C6 test host):
+
+- `test` 18/18, `c2` 37/37: no regressions; the six slot-retune checks
+  (0-10 ms after the SLOTn write) all show the floor with flags bit 0.
+- `scan` 7/7: 6,400 bins/s = 59.8 ms per 383-bin pass. Full readout of 15
+  pages: wire 30.8 / 7.7 / 1.9 ms, C6 total 38 / 13 / 7 ms at 0.25 / 1 /
+  4 MHz, no CRC retries. Floor count 13-15 (-51.5 dB). VTX on R3: scan
+  1.0-2.0 dBFS vs RSSI meter -0.9-0.6 dBFS, within 1.5 dB (no tuning of
+  SCAN_OFFSET needed). The C6's USB console dropped the first printed pages
+  after 250 kHz reads: test-host issue, fixed there (`G 0` reprint).
+- `scan-verify E3 R3 E6`: each the strongest bin within 1 MHz, 41-52 dB
+  above the floor. **Verified with a VTX: 5665-5905 MHz**, the Mach3's
+  selectable range (it skips E4 5645, E7 5925, E8 5945). Below 5665: tuning
+  correct (office 5 GHz Wi-Fi shows at 5191-5231 and elsewhere), level
+  assumed flat within a few dB (same measurement path at every frequency;
+  5150-5850 is the C5's own Wi-Fi band). The level differences between
+  channels (~6 dB per step) are within quad-handling variation (R3 read 1.0
+  and -5.2 dBFS minutes apart).
+
 ## Flashing: why uploads avoid esptool's USB reset (2026-10-16)
 
 With ESP-IDF 6.0.2 firmware running, esptool's DTR/RTS reset of the USB
@@ -342,4 +430,5 @@ ladder (240 R .. 8.2 k) summed onto one VIDEO node.
   receiver across most of a room (C4). Without it, nothing clipped on the
   bench. Near/far with one close digital quad cost ~2 dB (C4); several
   close quads at race power are still untested (track).
-- The receiver takes over the radio: no Wi-Fi on the receiver chip.
+- The receiver takes over the radio: no Wi-Fi while receiving (Wi-Fi only
+  in update mode, Phase E).

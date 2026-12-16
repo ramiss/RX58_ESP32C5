@@ -12,7 +12,7 @@
 #define REG_EXT        0xE
 #define REG_STATE      0xF
 
-#define REGS_IDENTIFY  0xC5009u      // 0xC5 + interface version 0.9 (section 7.3)
+#define REGS_IDENTIFY  0xC500Bu      // 0xC5 + interface version 0.11 (section 7.3)
 #define REGS_MIN_MHZ   5180u
 #define REGS_MAX_MHZ   5945u
 #define REGS_SLOTS     8
@@ -24,16 +24,43 @@
 #define EXT_GAIN          0xA
 #define EXT_READ_SELECT   0xB
 #define EXT_OPTIONS       0xC
+#define EXT_UPDATE        0xD         // UPDATE_MAGIC = enter update mode, 0 = leave it
+#define EXT_SCAN          0xE         // band-scan parameter: D15-D12 param, D11-D0 value
 #define EXT_NOP           0xF
+
+#define UPDATE_MAGIC      0xB007u
+
+// EXT SCAN parameters (section 7.2). Frequencies as MHz - 5000.
+#define SCAN_P_START      0
+#define SCAN_P_END        1
+#define SCAN_P_STEP       2
+#define SCAN_MHZ_BASE     5000u
+#define SCAN_MIN_MHZ      5180u
+#define SCAN_MAX_MHZ      5945u
+#define SCAN_MAX_STEP     16u
+#define SCAN_MAX_BINS     (SCAN_MAX_MHZ - SCAN_MIN_MHZ + 1u)   // 766 at a 1 MHz step
 
 #define MODE_RX5808       0
 #define MODE_MULTI        1
 #define MODE_VIDEO        2
+#define MODE_SCAN         3           // band-scan mode (section 9.4)
+#define MODE_UPDATE       4           // INFO only: firmware update mode (section 7.5)
+
+// INFO capability bits (section 9.1, byte 3).
+#define CAP_VIDEO         0x01
+#define CAP_MULTI         0x02
+#define CAP_FAST_READ     0x04
+#define CAP_READ_BACK     0x08
+#define CAP_UPDATE        0x10        // EXT UPDATE (Wi-Fi firmware update)
+#define CAP_SCAN          0x20        // band-scan mode, Block 3
 
 #define OPT_SMOOTHING     0x1         // median of 3, default on
 
-// READ_SELECT value: block 0-3, | READ_REARM = re-arm the last snapshot.
+// READ_SELECT value: block 0-3, | READ_REARM = re-arm the last snapshot,
+// D15-D8 = page (paged blocks: Block 3).
 #define READ_REARM        0x80
+#define READ_BLOCK_MASK   0x7f
+#define READ_PAGE_SHIFT   8
 
 typedef struct {
     uint8_t mode;                     // requested mode (MODE_*)
@@ -41,6 +68,8 @@ typedef struct {
     uint8_t pin_slot;                 // 1-8
     uint8_t gain;                     // 0 = firmware default
     uint8_t options;                  // OPT_*
+    uint16_t scan_start, scan_end;    // MHz; scan_end is on the step grid
+    uint8_t scan_step;                // MHz, 1-16
 } ext_state_t;
 
 void regs_reset(void);
@@ -65,6 +94,13 @@ bool regs_powered_down(void);
 void regs_ext(ext_state_t *out);
 // True once after any write that changed the frequency, power or EXT state.
 bool regs_take_changes(void);
+
+// The last EXT UPDATE request, once: UPDATE_ENTER (value UPDATE_MAGIC),
+// UPDATE_LEAVE (value 0) or UPDATE_NONE. Other values are ignored.
+#define UPDATE_NONE  0
+#define UPDATE_ENTER 1
+#define UPDATE_LEAVE 2
+int regs_take_update_request(void);
 
 // RX5808 register 0x01 encoding, as hosts compute it.
 uint32_t regs_encode_mhz(uint32_t mhz);

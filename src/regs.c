@@ -22,10 +22,22 @@ static uint32_t s_regs[16] = {
 };
 // Power-on EXT state (section 7.4): RX5808 mode, slot 1 = register 0x01's
 // default frequency (5865 MHz), other slots off, smoothing on.
+// Band scan: 5181-5945 MHz in 2 MHz steps (383 bins, section 9.4).
 static ext_state_t s_ext = {
     .mode = MODE_RX5808, .slot_mhz = {5865}, .pin_slot = 1, .gain = 0, .options = OPT_SMOOTHING,
+    .scan_start = 5181, .scan_end = 5945, .scan_step = 2,
 };
+// END as the host wrote it; s_ext.scan_end is it clamped onto the grid.
+static uint16_t s_scan_end_req = 5945;
+
+static IRAM_ATTR void scan_normalise(void)
+{
+    const uint32_t start = s_ext.scan_start, step = s_ext.scan_step;
+    const uint32_t end = s_scan_end_req > start ? s_scan_end_req : start;
+    s_ext.scan_end = (uint16_t)(start + (end - start) / step * step);
+}
 static volatile bool s_changed;
+static volatile int s_update_req = UPDATE_NONE;
 static volatile int64_t s_mode_write_us;
 static regs_select_cb_t s_select_cb;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -61,9 +73,15 @@ static IRAM_ATTR void ext_write(uint32_t data)
         if (s_select_cb) s_select_cb(v);
         return;
     }
+    if (sub == EXT_UPDATE) {
+        // Acted on by the firmware's task (it restarts), not here.
+        if (v == UPDATE_MAGIC) s_update_req = UPDATE_ENTER;
+        else if (v == 0) s_update_req = UPDATE_LEAVE;
+        return;
+    }
     bool changed = false;
     portENTER_CRITICAL_SAFE(&s_mux);
-    if (sub == EXT_MODE && v <= MODE_VIDEO) {
+    if (sub == EXT_MODE && v <= MODE_SCAN) {
         changed = s_ext.mode != v;
         s_ext.mode = (uint8_t)v;
         if (changed) s_mode_write_us = esp_timer_get_time();
@@ -80,6 +98,20 @@ static IRAM_ATTR void ext_write(uint32_t data)
     } else if (sub == EXT_OPTIONS) {
         s_ext.options = (uint8_t)(v & OPT_SMOOTHING);
         changed = true;
+    } else if (sub == EXT_SCAN) {
+        // D15-D12 parameter, D11-D0 value (section 7.2). Bad values: ignored.
+        const uint32_t p = v >> 12, x = v & 0xfffu, mhz = SCAN_MHZ_BASE + x;
+        if (p == SCAN_P_START && mhz >= SCAN_MIN_MHZ && mhz <= SCAN_MAX_MHZ) {
+            s_ext.scan_start = (uint16_t)mhz;
+            changed = true;
+        } else if (p == SCAN_P_END && mhz >= SCAN_MIN_MHZ && mhz <= SCAN_MAX_MHZ) {
+            s_scan_end_req = (uint16_t)mhz;
+            changed = true;
+        } else if (p == SCAN_P_STEP && x >= 1 && x <= SCAN_MAX_STEP) {
+            s_ext.scan_step = (uint8_t)x;
+            changed = true;
+        }
+        if (changed) scan_normalise();
     }
     if (changed) s_changed = true;
     portEXIT_CRITICAL_SAFE(&s_mux);
@@ -136,6 +168,15 @@ bool regs_take_changes(void)
     s_changed = false;
     portEXIT_CRITICAL_SAFE(&s_mux);
     return c;
+}
+
+int regs_take_update_request(void)
+{
+    portENTER_CRITICAL_SAFE(&s_mux);
+    const int r = s_update_req;
+    s_update_req = UPDATE_NONE;
+    portEXIT_CRITICAL_SAFE(&s_mux);
+    return r;
 }
 
 uint32_t regs_encode_mhz(uint32_t mhz)

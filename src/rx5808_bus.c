@@ -59,6 +59,7 @@ static uint8_t s_rx[NTRANS][TRANS_BYTES] __attribute__((aligned(4)));
 // Shared transmit buffer: the latest block snapshot (0xFF past its end).
 static DRAM_ATTR uint8_t s_tx[TRANS_BYTES] __attribute__((aligned(4)));
 static bus_block_builder_t s_builder;
+static uint32_t s_paged;                 // bit n: block n is paged (re-arm rebuilds)
 static volatile bool s_armed;           // the next frame is a readout
 static volatile bool s_in_readout;      // a readout frame is in progress
 static volatile unsigned s_readout_pending;  // readout frames whose transaction is not done yet
@@ -203,15 +204,17 @@ static IRAM_ATTR void log_frame(uint32_t bits, uint32_t word)
 }
 
 // READ_SELECT (from regs_write() in frame_done(), i.e. this interrupt):
-// snapshot block n into s_tx, or re-arm the last snapshot.
+// snapshot block n into s_tx, or re-arm the last snapshot. A paged block
+// (Block 3) is rebuilt on a re-arm: page p of the same frozen snapshot.
 static IRAM_ATTR void read_select(uint32_t v)
 {
     s_st.requests++;
-    if (v & READ_REARM) {
+    const uint32_t block = v & READ_BLOCK_MASK;
+    if ((v & READ_REARM) && !(block < 32 && (s_paged >> block & 1u))) {
         if (s_have_snapshot) s_armed = true;
         return;
     }
-    size_t n = s_builder ? s_builder(v & 0x7fu, s_tx) : 0;
+    size_t n = s_builder ? s_builder(v, s_tx) : 0;
     if (n > TRANS_BYTES) n = TRANS_BYTES;
     for (size_t i = n; i < TRANS_BYTES; ++i) s_tx[i] = 0xff;   // past the end reads as 1s
     s_have_snapshot = true;
@@ -294,7 +297,11 @@ esp_err_t bus_init(void)
 // Frames are handled in frame_done(); nothing is left for the task.
 void bus_poll(void) {}
 
-void bus_set_block_builder(bus_block_builder_t fn) { s_builder = fn; }
+void bus_set_block_builder(bus_block_builder_t fn, uint32_t paged_mask)
+{
+    s_builder = fn;
+    s_paged = paged_mask;
+}
 
 // Input glitch filters. A host whose DATA changes on the CLOCK falling edge
 // (hardware SPI) made SELECT glitch at the C5 on bench jumpers: one 32-clock

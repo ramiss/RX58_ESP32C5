@@ -11,8 +11,10 @@
 // frames do:
 //   F mhz      tune (register 0x01; the RX5808 2 MHz step applies)
 //   G g        gain (EXT GAIN; 0 = default, RX_DEFAULT_GAIN)
-//   Y m        mode (EXT MODE): 0 RX5808, 1 multi-channel
+//   Y m        mode (EXT MODE): 0 RX5808, 1 multi-channel, 3 band scan
 //   S n mhz    slot n (1-8) frequency (EXT SLOTn; 0 = off)
+//   K p v      band-scan parameter (EXT SCAN): 0 start MHz, 1 end MHz,
+//              2 step MHz (1-16)
 //   N n        RX5808 mode: snapshots per reading (1-32)
 //   P mv       RSSI filter full scale in mV at 100% duty (calibration)
 //   O duty     hold the PWM at duty 0-1023 (RC filter check); -1 = follow RSSI
@@ -22,6 +24,7 @@
 //   Z mask     bus glitch filters (1 SEL, 2 CLK, 4 DATA)
 //   U 0|1      bus pull-ups (wiring check)
 //   I          bus pin levels (wiring check)
+//   W          restart into Wi-Fi update mode (src/updater.c)
 //   ?          configuration
 //   B          (single byte, anywhere) reboot to the ROM loader
 //
@@ -46,6 +49,7 @@
 #include "rf_min.h"
 #include "rssi_out.h"
 #include "rx5808_bus.h"
+#include "updater.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +62,7 @@
 #include "esp_rom_sys.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -76,6 +81,15 @@ static rx_stats_t s_st;
 
 static void ext(uint32_t sub, uint32_t value) { regs_write(REG_EXT, (sub << 16) | (value & 0xffffu)); }
 
+// Stop the radio (the dump writer first, as for the ROM loader) and restart
+// into update mode: the access point needs the radio set up normally.
+static void enter_update_mode(void)
+{
+    rf_min_writer_stop();
+    (void)esp_wifi_stop();
+    updater_restart_into();
+}
+
 static void print_config(void)
 {
     ext_state_t e;
@@ -83,8 +97,9 @@ static void print_config(void)
     printf("OK cfg mode=%u mhz=%u reg01_mhz=%lu gain=%u per_reading=%u slots=", receiver_mode(), receiver_mhz(),
            (unsigned long)regs_mhz(), e.gain ? e.gain : RX_DEFAULT_GAIN, receiver_per_reading());
     for (int s = 0; s < REGS_SLOTS; ++s) printf("%s%u", s ? "," : "", e.slot_mhz[s]);
-    printf(" pin_slot=%u smoothing=%u stream=%d rf=%d powered_down=%d\n", e.pin_slot, e.options & OPT_SMOOTHING,
-           s_streaming, s_up, receiver_powered_down());
+    printf(" pin_slot=%u smoothing=%u scan=%u-%u/%u stream=%d rf=%d powered_down=%d\n", e.pin_slot,
+           e.options & OPT_SMOOTHING, e.scan_start, e.scan_end, e.scan_step, s_streaming, s_up,
+           receiver_powered_down());
 }
 
 static void print_bus(void)
@@ -146,8 +161,16 @@ static void handle_line(char *line)
         ext(EXT_GAIN, (uint32_t)a[0]);
         break;
     case 'Y':
-        if (na != 1 || a[0] < 0 || a[0] > 1) { printf("ERR Y 0|1\n"); return; }
+        if (na != 1 || a[0] < 0 || a[0] > 3 || a[0] == 2) { printf("ERR Y 0|1|3\n"); return; }
         ext(EXT_MODE, (uint32_t)a[0]);
+        break;
+    case 'K':
+        if (na != 2 || a[0] < 0 || a[0] > 2 ||
+            (a[0] < 2 ? a[1] < (long)SCAN_MIN_MHZ || a[1] > (long)SCAN_MAX_MHZ : a[1] < 1 || a[1] > (long)SCAN_MAX_STEP)) {
+            printf("ERR K 0|1 mhz(%u-%u) or K 2 step(1-%u)\n", SCAN_MIN_MHZ, SCAN_MAX_MHZ, SCAN_MAX_STEP);
+            return;
+        }
+        ext(EXT_SCAN, ((uint32_t)a[0] << 12) | (uint32_t)(a[0] < 2 ? a[1] - (long)SCAN_MHZ_BASE : a[1]));
         break;
     case 'S':
         if (na != 2 || a[0] < 1 || a[0] > 8 || (a[1] && (a[1] < REGS_MIN_MHZ || a[1] > REGS_MAX_MHZ))) {
@@ -194,6 +217,7 @@ static void handle_line(char *line)
         printf("OK pins data(D10)=%d sel(D8)=%d clk(D1)=%d\n", gpio_get_level(BUS_PIN_DATA),
                gpio_get_level(BUS_PIN_SEL), gpio_get_level(BUS_PIN_CLK));
         return;
+    case 'W': enter_update_mode(); return;
     case '?': break;
     default: printf("ERR unknown command '%c'\n", cmd); return;
     }
@@ -219,6 +243,7 @@ static void poll_console(void)
 
 static void stream(const rx_result_t *r)
 {
+    if (r->mode == MODE_SCAN) return;     // the spectrum is read over the bus (Block 3)
     if (r->mode == MODE_RX5808) {
         if (!r->n) return;
         uint8_t buf[22], *q = buf;
@@ -263,11 +288,15 @@ static void rx_task(void *arg)
         const int64_t now = esp_timer_get_time();
         if (now >= next_console) {
             poll_console();
+            // EXT UPDATE from the host (a leave request is for update mode).
+            if (regs_take_update_request() == UPDATE_ENTER) enter_update_mode();
             next_console = now + 1000;
         }
         if (!s_up) { vTaskDelay(1); continue; }
         const uint32_t c0 = esp_cpu_get_cycle_count();
         if (!receiver_step(&r)) { vTaskDelay(1); continue; }
+        // Readings arrive: a freshly updated image works, keep it (rollback).
+        if (r.n) updater_mark_valid();
         const uint32_t dc = esp_cpu_get_cycle_count() - c0;
         const int64_t t = esp_timer_get_time();
         s_st.steps++;
@@ -310,6 +339,9 @@ void rx_bench_main(void)
     esp_err_t bus_err = bus_init();
     printf(bus_err == ESP_OK ? "OK bus up at %lld ms\n" : "ERR bus init failed at %lld ms\n",
            esp_timer_get_time() / 1000);
+    // Update mode instead of the receiver: requested by the last run (EXT
+    // UPDATE, console W) or four quick power-ons/resets.
+    if (updater_boot_check()) updater_main();
     const hop_config_t hc = {.gain = RX_DEFAULT_GAIN, .skip = HOP_SKIP_CKGEN | HOP_SKIP_FREQMEM,
                              .lo_side = -1, .mirrored = 1, .samples = 256};
     esp_err_t err = hop_init(&hc);

@@ -84,6 +84,9 @@ static hop_stats_t s_stats;
 
 // Meter: 8-tap periodic Hann window times a mixer at +-fs/8, Q14.
 static int16_t s_cr[8], s_ci[8];
+// Fine meter (band scan): the same bin with a 32-tap window (2.5 MHz bins).
+#define FINE_TAPS 32
+static int16_t s_fr[FINE_TAPS], s_fi[FINE_TAPS];
 // round(256 * log2(1 + i / 256))
 static uint8_t s_log2_frac[256];
 
@@ -108,6 +111,13 @@ static void build_meter(void)
         double ph = -2.0 * M_PI * bin * j / 8.0;
         s_cr[j] = (int16_t)lround(16384.0 * w * cos(ph));
         s_ci[j] = (int16_t)lround(16384.0 * w * sin(ph));
+    }
+    // The pilot at +-fs/8 is bin +-4 of 32.
+    for (int j = 0; j < FINE_TAPS; ++j) {
+        double w = 0.5 - 0.5 * cos(2.0 * M_PI * j / FINE_TAPS);
+        double ph = -2.0 * M_PI * (bin * FINE_TAPS / 8) * j / FINE_TAPS;
+        s_fr[j] = (int16_t)lround(16384.0 * w * cos(ph));
+        s_fi[j] = (int16_t)lround(16384.0 * w * sin(ph));
     }
 }
 
@@ -275,6 +285,62 @@ IRAM_ATTR uint16_t hop_measure(uint32_t first, uint32_t n, uint8_t *clip)
     if (clip) *clip = clips > 255 ? 255 : (uint8_t)clips;
     int32_t r = db16(acc / (n / 8)) - RSSI_OFFSET;
     return r < 1 ? 1 : (r > 65535 ? 65535 : (uint16_t)r);
+}
+
+// Fine meter: hop_measure() with the 32-tap table. Noise bandwidth 1.5 bins
+// = 3.75 MHz (8-tap: 15 MHz); -6 dB width ~5 MHz; exact nulls at DC and the
+// image (Hann zeros at every other integer bin). The window sums to 16
+// instead of 4, so a tone gives 16x |X|^2: +12.04 dB, taken off here so a
+// CW carrier reads the same on both meters; the noise floor reads ~6 dB
+// lower (a quarter of the bandwidth).
+#define RSSI_OFFSET_FINE (RSSI_OFFSET + 193)
+
+IRAM_ATTR uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip)
+{
+    const uint32_t *x = (const uint32_t *)DUMP_RAM + first;
+    n &= ~(uint32_t)(FINE_TAPS - 1);
+    if (n < FINE_TAPS) return 0;
+    int32_t si = 0, sq = 0;
+    uint32_t clips = 0;
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t w = x[k];
+        int32_t i = sext10(w), q = sext10(w >> 10);
+        si += i;
+        sq += q;
+        clips += (i >= 511 || i <= -512 || q >= 511 || q <= -512);
+    }
+    const int32_t half = (int32_t)n / 2;
+    const int32_t di = (si >= 0 ? si + half : si - half) / (int32_t)n;
+    const int32_t dq = (sq >= 0 ? sq + half : sq - half) / (int32_t)n;
+    uint64_t acc = 0;
+    for (uint32_t b = 0; b < n; b += FINE_TAPS) {
+        int32_t xr = 0, xi = 0;
+        for (int j = 0; j < FINE_TAPS; ++j) {
+            uint32_t w = x[b + j];
+            int32_t i = sext10(w) - di, q = sext10(w >> 10) - dq;
+            xr += i * s_fr[j] - q * s_fi[j];
+            xi += i * s_fi[j] + q * s_fr[j];
+        }
+        acc += (uint64_t)((int64_t)xr * xr) + (uint64_t)((int64_t)xi * xi);
+    }
+    if (clip) *clip = clips > 255 ? 255 : (uint8_t)clips;
+    int32_t r = db16(acc / (n / FINE_TAPS)) - RSSI_OFFSET_FINE;
+    return r < 1 ? 1 : (r > 65535 ? 65535 : (uint16_t)r);
+}
+
+bool hop_read_bin(uint16_t mhz, uint32_t samples, bool fine, hop_reading_t *out)
+{
+    const uint32_t a = ccount();
+    if (hop_gain_check()) s_stats.gain_rewrites++;
+    hop_tune(hop_lo_mhz(mhz));
+    if (s_cfg.settle_us) esp_rom_delay_us(s_cfg.settle_us);
+    const bool ok = hop_capture(samples, NULL);
+    out->t_us = 0;
+    out->clip = 0;
+    out->rssi = !ok ? 0 : fine ? hop_measure_fine(0, samples, &out->clip) : hop_measure(0, samples, &out->clip);
+    if (!ok) s_stats.timeouts++;
+    stat_add(&s_stats.slot, ccount() - a);
+    return ok;
 }
 
 unsigned hop_cycle(hop_reading_t out[HOP_MAX_SLOTS], uint8_t *mask, uint32_t *t0_us)

@@ -24,6 +24,32 @@
       "presentation": { "reveal": "always", "panel": "shared", "clear": true }
     },
     {
+      "label": "Flash C5 receiver",
+      "detail": "Build and flash xiao_c5. Finds the C5's port by itself, even with the C6 tester plugged in too.",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/tools/flash.ps1", "c5"],
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true }
+    },
+    {
+      "label": "Flash C6 bus tester",
+      "detail": "Build and flash tools/spi_host. Finds the C6's port by itself, even with the C5 plugged in too.",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/tools/flash.ps1", "c6"],
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true }
+    },
+    {
+      "label": "Find boards (which COM port is which)",
+      "type": "shell",
+      "command": "${env:USERPROFILE}/.pio-c5/penv/Scripts/python.exe",
+      "args": ["${workspaceFolder}/tools/find_board.py", "list"],
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true }
+    },
+    {
       "label": "Publish Release (tag + push)",
       "detail": "Tag a stable vMAJOR.MINOR.PATCH and push; CI publishes the GitHub Release the flasher downloads.",
       "type": "shell",

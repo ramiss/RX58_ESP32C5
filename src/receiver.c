@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The receiver: one firmware, three modes (datasheet 7.4). RX5808 mode and
-// multi-channel mode both run on the hop engine's 10-bit RF-dump snapshots
-// (src/hop_engine.c), so a switch between them is a change of what the next
-// step measures: in place, no restart. Video mode (Phase D) is not built
-// yet; INFO reports no video capability and a MODE = 2 request is ignored.
+// The receiver: one firmware, four modes (datasheet 7.4). RX5808 mode,
+// multi-channel mode and band-scan mode all run on the hop engine's 10-bit
+// RF-dump snapshots (src/hop_engine.c), so a switch between them is a change
+// of what the next step measures: in place, no restart.
+// Band-scan mode: one retune per bin from START to END, fine meter, peak and
+// mean per bin over the host's interval (Block 3, section 9.4).
+// Video mode (Phase D) is not built yet; INFO reports no video capability
+// and a MODE = 2 request is ignored.
 //
 // RX5808 mode: one channel (register 0x01), no retune between readings;
 //   each reading is the mean of N snapshots (default 4, ~4400 readings/s).
@@ -28,10 +31,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
-#define CAP_VIDEO       0x01
-#define CAP_MULTI       0x02
-#define CAP_FAST_READ   0x04
-#define CAP_READ_BACK   0x08
+// CAP_* bits: regs.h (shared with src/updater.c's INFO).
 #define INFO_POWERED_DOWN 0x01
 #define INFO_SWITCHING    0x02
 #define INFO_OVERLOAD     0x04
@@ -74,6 +74,52 @@ static portMUX_TYPE s_pk_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t s_hist[REGS_SLOTS][3];
 static uint8_t s_hist_n[REGS_SLOTS];
 static bool s_smoothing = true;
+// Multi-channel mode: the frequency each slot is measured at (applied by
+// apply_changes()). A PEAKS snapshot compares it with the register file to
+// spot a slot whose retune has not taken effect yet (section 9.2).
+static volatile uint16_t s_applied_mhz[REGS_SLOTS];
+
+// ---- Band scan (section 9.4) ---------------------------------------------
+// One retune per bin, fine meter (3.75 MHz noise bandwidth), 512 samples.
+// Two accumulator sets: the radio task fills the working one; a READ_SELECT
+// = 3 request (SPI interrupt) freezes it and swaps. Instead of clearing a
+// set in the interrupt, each bin carries the generation it was written in;
+// bins from older generations read as "no reading".
+#define SCAN_SAMPLES    512
+#define SCAN_PER_STEP   16              // bins per receiver_step (~2.5 ms)
+// 1/16 dB at count 0 (-55 dBFS input-referred). Derived from measured data,
+// not guessed: the RSSI meter's floor is ~864 (-46, C3/C4); the fine bin is
+// 1/4 as wide (3.75 vs 15 MHz ENBW), so its floor is 6 dB lower, ~768 ->
+// count 12. The clip level, ~1744 (+9), lands at count 255. CW tones read
+// the same on both meters (the +12.04 dB in RSSI_OFFSET_FINE).
+#define SCAN_OFFSET     720
+#define SCAN_HDR        10
+#define SCAN_PAGE_BINS  26              // (64 - 10 - 2) / 2
+#define SCAN_PAGE_LEN   64
+#define SCAN_F_MISSED   0x01
+#define SCAN_F_CLIPPED  0x02
+#define SCAN_F_FIRST    0x04
+
+typedef struct {
+    uint32_t sum;                       // 1/16 dB
+    uint16_t peak, n, gen;
+} scan_acc_t;
+static scan_acc_t s_scan_acc[2][SCAN_MAX_BINS];
+// Working interval (task writes, ISR swaps; under s_pk_mux).
+static uint8_t s_scan_work;             // working set index
+static uint16_t s_scan_gen = 1;         // working set's generation
+static uint16_t s_scan_start = 5181, s_scan_bins = 383;
+static uint8_t s_scan_step = 2;
+static uint16_t s_scan_passes;
+static bool s_scan_clip, s_scan_missed = true, s_scan_first = true;
+static unsigned s_scan_pos;             // next bin (task only)
+static uint16_t s_scan_seq;
+// Frozen snapshot (ISR only, built on a request).
+static struct {
+    bool valid;
+    uint8_t set, step, passes, flags;
+    uint16_t gen, start, bins, seq;
+} s_fz;
 
 static void reset_slot_state(void)
 {
@@ -82,6 +128,59 @@ static void reset_slot_state(void)
     s_missed = true;
     portEXIT_CRITICAL(&s_pk_mux);
     memset(s_hist_n, 0, sizeof s_hist_n);
+}
+
+// One slot moved to another frequency (multi-channel mode): drop its peak,
+// latest reading and median history, flag the interval (section 9.2).
+static void reset_one_slot(unsigned s)
+{
+    portENTER_CRITICAL(&s_pk_mux);
+    memset(&s_pk[s], 0, sizeof s_pk[s]);
+    s_missed = true;
+    portEXIT_CRITICAL(&s_pk_mux);
+    s_hist_n[s] = 0;
+}
+
+// New scan range/step, or entering scan mode: start the sweep again with an
+// empty working interval.
+static void scan_reset(const ext_state_t *e, bool entering)
+{
+    portENTER_CRITICAL(&s_pk_mux);
+    s_scan_start = e->scan_start;
+    s_scan_step = e->scan_step;
+    s_scan_bins = (uint16_t)((e->scan_end - e->scan_start) / e->scan_step + 1u);
+    if (s_scan_bins > SCAN_MAX_BINS) s_scan_bins = SCAN_MAX_BINS;
+    s_scan_gen++;                       // older bins read as "no reading"
+    if (!s_scan_gen) s_scan_gen = 1;
+    s_scan_passes = 0;
+    s_scan_clip = false;
+    s_scan_missed = true;
+    if (entering) {
+        s_scan_first = true;
+        s_scan_seq = 0;
+        s_fz.valid = false;
+    }
+    portEXIT_CRITICAL(&s_pk_mux);
+    s_scan_pos = 0;
+}
+
+static void scan_record(unsigned bin, uint16_t v, bool clip)
+{
+    portENTER_CRITICAL(&s_pk_mux);
+    scan_acc_t *a = &s_scan_acc[s_scan_work][bin];
+    if (a->gen != s_scan_gen) {
+        a->gen = s_scan_gen;
+        a->sum = 0;
+        a->n = 0;
+        a->peak = 0;
+    }
+    if (a->n < 0xffffu) {
+        a->sum += v;
+        a->n++;
+    }
+    if (v > a->peak) a->peak = v;
+    if (clip) s_scan_clip = true;
+    portEXIT_CRITICAL(&s_pk_mux);
 }
 
 // A meter reading (16 * (dBFS + 100) at the gain in use) referred to the
@@ -147,12 +246,22 @@ static void apply_changes(void)
 
     // Video mode is not built yet: a MODE = 2 request leaves the mode as is.
     const uint8_t want = e.mode == MODE_VIDEO ? s_mode : e.mode;
+    bool entered_scan = false;
     if (want != s_mode) {
         s_mode = want;
         reset_slot_state();
         s_retune = true;                         // RX5808 mode must retune after hopping
         s_switches++;
         s_last_switch_us = (uint32_t)(esp_timer_get_time() - regs_mode_write_us());
+        if (s_mode == MODE_SCAN) {
+            entered_scan = true;
+            rssi_out_set(0);                     // the pin holds the no-signal level
+        }
+    }
+    if (s_mode == MODE_SCAN) {
+        const uint16_t bins = (uint16_t)((e.scan_end - e.scan_start) / e.scan_step + 1u);
+        if (entered_scan || e.scan_start != s_scan_start || e.scan_step != s_scan_step || bins != s_scan_bins)
+            scan_reset(&e, entered_scan);
     }
 
     hop_config_t c = s_cfg;
@@ -162,11 +271,16 @@ static void apply_changes(void)
         for (int s = 0; s < REGS_SLOTS; ++s) {
             c.mhz[s] = e.slot_mhz[s];
             if (c.mhz[s]) mask |= 1u << s;
+            // A slot moved from one frequency to another: this is the hop
+            // boundary where the new one takes effect, so every reading
+            // still in the slot is from the old frequency (section 9.2).
+            if (c.mhz[s] && s_cfg.mhz[s] && c.mhz[s] != s_cfg.mhz[s]) reset_one_slot((unsigned)s);
         }
     } else {
         memset(c.mhz, 0, sizeof c.mhz);
-        mask = 0x01;
+        mask = s_mode == MODE_SCAN ? 0x00 : 0x01;
     }
+    for (int s = 0; s < REGS_SLOTS; ++s) s_applied_mhz[s] = c.mhz[s];
     if (mask != s_active_mask || s_retune) {
         if (mask != s_active_mask) reset_slot_state();
         // Restart the readings/s window: one that straddles a mode or slot
@@ -271,14 +385,45 @@ static bool step_multi(rx_result_t *out)
     return true;
 }
 
+// Band scan: SCAN_PER_STEP bins of the sweep, then back to apply_changes()
+// and the console. Readings go into the working interval (no smoothing:
+// one bin's readings are a whole pass apart).
+static bool step_scan(rx_result_t *out)
+{
+    out->mode = MODE_SCAN;
+    out->n = 0;
+    for (unsigned k = 0; k < SCAN_PER_STEP; ++k) {
+        // A snapshot masks interrupts for ~7 us: not during a slow read.
+        while (bus_slow_frame_active()) {}
+        const unsigned bin = s_scan_pos;
+        hop_reading_t r;
+        (void)hop_read_bin((uint16_t)(s_scan_start + bin * s_scan_step), SCAN_SAMPLES, true, &r);
+        if (r.rssi) {
+            scan_record(bin, input_level(r.rssi), r.clip > 0);
+            if (r.clip) s_overload = true;
+            s_rate_count++;
+        }
+        if (++s_scan_pos >= s_scan_bins) {
+            s_scan_pos = 0;
+            portENTER_CRITICAL(&s_pk_mux);
+            if (s_scan_passes < 0xffffu) s_scan_passes++;
+            portEXIT_CRITICAL(&s_pk_mux);
+        }
+    }
+    return true;
+}
+
 bool receiver_step(rx_result_t *out)
 {
     apply_changes();
     out->t0_us = (uint32_t)esp_timer_get_time();
-    const bool ok = s_mode == MODE_MULTI ? step_multi(out) : step_rx5808(out);
+    const bool ok = s_mode == MODE_MULTI ? step_multi(out)
+                  : s_mode == MODE_SCAN  ? step_scan(out)
+                                         : step_rx5808(out);
     const int64_t now = esp_timer_get_time();
     if (now - s_rate_t0 >= 1000000) {
-        unsigned slots = __builtin_popcount(s_active_mask);
+        // Scan mode: bin readings per second (no slots).
+        unsigned slots = s_mode == MODE_SCAN ? 1u : (unsigned)__builtin_popcount(s_active_mask);
         s_rate = slots ? s_rate_count / slots : 0;
         s_rate_count = 0;
         s_rate_t0 = now;
@@ -317,16 +462,19 @@ static IRAM_ATTR size_t block_info(uint8_t *b)
     b[i++] = 0xC5;
     b[i++] = (REGS_IDENTIFY >> 8) & 0xfu;            // protocol major
     b[i++] = REGS_IDENTIFY & 0xffu;                  // protocol minor
-    b[i++] = CAP_MULTI | CAP_FAST_READ | CAP_READ_BACK;
+    b[i++] = CAP_MULTI | CAP_FAST_READ | CAP_READ_BACK | CAP_UPDATE | CAP_SCAN;
     put16(b, &i, RX_FW_VERSION);
     b[i++] = s_mode;
     const bool switching = e.mode != s_mode && e.mode != MODE_VIDEO;
     b[i++] = (uint8_t)((s_powered_down ? INFO_POWERED_DOWN : 0) | (switching || s_retune ? INFO_SWITCHING : 0) |
                        (s_overload ? INFO_OVERLOAD : 0));
     s_overload = false;
-    const uint16_t f = s_mode == MODE_MULTI ? e.slot_mhz[(s_pin_slot - 1u) & 7u] : s_mhz;
+    // Scan mode: the first bin's frequency and the page count.
+    const uint16_t f = s_mode == MODE_MULTI ? e.slot_mhz[(s_pin_slot - 1u) & 7u]
+                     : s_mode == MODE_SCAN  ? s_scan_start
+                                            : s_mhz;
     put16(b, &i, f);
-    b[i++] = s_active_mask;
+    b[i++] = s_mode == MODE_SCAN ? (uint8_t)((s_scan_bins + SCAN_PAGE_BINS - 1u) / SCAN_PAGE_BINS) : s_active_mask;
     b[i++] = s_cfg.gain;
     put16(b, &i, s_rate > 65535 ? 65535 : s_rate);
     return finish(b, i);
@@ -347,8 +495,25 @@ static IRAM_ATTR size_t block_peaks(uint8_t *b)
     b[i++] = 0;                                      // valid, filled below
     b[i++] = 0;                                      // clipped
     uint8_t valid = 0, clipped = 0;
+    // A slot written to a new frequency that the radio task has not applied
+    // yet (multi-channel mode) holds old-frequency readings only: report it
+    // empty and flag the interval. apply_changes() clears it again at the
+    // hop boundary, so nothing from the old frequency survives (9.2).
+    ext_state_t e;
+    regs_ext(&e);
+    bool pending = false;
     portENTER_CRITICAL_ISR(&s_pk_mux);
-    b[i++] = s_missed ? 0x01 : 0x00;
+    for (unsigned s = 0; s < REGS_SLOTS; ++s) {
+        if (s_mode == MODE_MULTI && (mask >> s & 1u) && e.slot_mhz[s] != s_applied_mhz[s]) {
+            peak_t *p = &s_pk[s];
+            p->valid = false;
+            p->clipped = false;
+            p->peak = 0;
+            p->latest = 0;
+            pending = true;
+        }
+    }
+    b[i++] = s_missed || pending ? 0x01 : 0x00;
     s_missed = false;
     for (unsigned s = 0; s < REGS_SLOTS; ++s) {
         if (!(mask >> s & 1u)) continue;
@@ -382,19 +547,88 @@ static IRAM_ATTR size_t block_regs(uint8_t *b)
     return finish(b, i);
 }
 
-static IRAM_ATTR size_t build_block(unsigned block, uint8_t *buf)
+// 1/16 dB -> scan count: 0.25 dB per count from SCAN_OFFSET, 1-255.
+static IRAM_ATTR uint8_t scan_u8(uint32_t v16)
 {
-    switch (block) {
+    if (v16 <= SCAN_OFFSET) return 1;
+    const uint32_t c = (v16 - SCAN_OFFSET + 2u) / 4u;
+    return c < 1 ? 1 : c > 255 ? 255 : (uint8_t)c;
+}
+
+// Freeze the working interval (READ_SELECT = 3) and start a new one.
+static IRAM_ATTR void scan_freeze(void)
+{
+    portENTER_CRITICAL_ISR(&s_pk_mux);
+    s_fz.valid = true;
+    s_fz.set = s_scan_work;
+    s_fz.gen = s_scan_gen;
+    s_fz.start = s_scan_start;
+    s_fz.bins = s_scan_bins;
+    s_fz.step = s_scan_step;
+    s_fz.passes = s_scan_passes > 255 ? 255 : (uint8_t)s_scan_passes;
+    s_fz.flags = (uint8_t)((s_scan_missed ? SCAN_F_MISSED : 0) | (s_scan_clip ? SCAN_F_CLIPPED : 0) |
+                           (s_scan_first ? SCAN_F_FIRST : 0));
+    s_fz.seq = ++s_scan_seq;
+    s_scan_work ^= 1u;
+    if (++s_scan_gen == 0) s_scan_gen = 1;       // the new working set starts empty
+    s_scan_passes = 0;
+    s_scan_clip = false;
+    s_scan_missed = false;
+    s_scan_first = false;
+    portEXIT_CRITICAL_ISR(&s_pk_mux);
+}
+
+// SCAN page (section 9.4, always 64 bytes): seq u16, page, page_count,
+// first_bin_mhz u16, step_mhz, bins in page, passes, flags; 26 x (peak,
+// mean); CRC-16. A new request (READ_SELECT = 3) freezes the interval and
+// gives page 0; a re-arm (0x83 | page << 8) gives a page of the same one.
+static IRAM_ATTR size_t block_scan(uint32_t select, uint8_t *b)
+{
+    if (s_mode != MODE_SCAN) return 0;
+    if (!(select & READ_REARM)) scan_freeze();
+    if (!s_fz.valid) return 0;
+    const unsigned page = (select >> READ_PAGE_SHIFT) & 0xffu;
+    const unsigned pages = (s_fz.bins + SCAN_PAGE_BINS - 1u) / SCAN_PAGE_BINS;
+    if (page >= pages) return 0;
+    const unsigned first = page * SCAN_PAGE_BINS;
+    const unsigned nb = s_fz.bins - first < SCAN_PAGE_BINS ? s_fz.bins - first : SCAN_PAGE_BINS;
+    size_t i = 0;
+    put16(b, &i, s_fz.seq);
+    b[i++] = (uint8_t)page;
+    b[i++] = (uint8_t)pages;
+    put16(b, &i, s_fz.start + first * s_fz.step);
+    b[i++] = s_fz.step;
+    b[i++] = (uint8_t)nb;
+    b[i++] = s_fz.passes;
+    b[i++] = s_fz.flags;
+    // The frozen set is no longer written: the task fills the other one.
+    const scan_acc_t *a = &s_scan_acc[s_fz.set][first];
+    for (unsigned k = 0; k < SCAN_PAGE_BINS; ++k) {
+        if (k < nb && a[k].gen == s_fz.gen && a[k].n) {
+            b[i++] = scan_u8(a[k].peak);
+            b[i++] = scan_u8((a[k].sum + a[k].n / 2u) / a[k].n);
+        } else {
+            b[i++] = 0;                              // no reading (or past the last bin)
+            b[i++] = 0;
+        }
+    }
+    return finish(b, i);                             // 10 + 52 + 2 = 64
+}
+
+static IRAM_ATTR size_t build_block(uint32_t select, uint8_t *buf)
+{
+    switch (select & READ_BLOCK_MASK) {
     case 0: return block_info(buf);
     case 1: return block_peaks(buf);
     case 2: return block_regs(buf);
+    case 3: return block_scan(select, buf);
     default: return 0;                               // reads as 0xFF, CRC will not match
     }
 }
 
 esp_err_t receiver_init(void)
 {
-    bus_set_block_builder(build_block);
+    bus_set_block_builder(build_block, 1u << 3);     // Block 3 is paged
     (void)regs_take_changes();
     s_powered_down = regs_powered_down();
     rssi_out_enable(!s_powered_down);

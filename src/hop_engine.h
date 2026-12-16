@@ -67,6 +67,12 @@ void hop_tune(uint32_t lo_mhz);
 bool hop_capture(uint32_t n, uint32_t *cycles);
 // Band power of words [first, first + n) of the dump bank (n multiple of 8).
 uint16_t hop_measure(uint32_t first, uint32_t n, uint8_t *clip);
+// The same with a 32-tap window: 3.75 MHz noise bandwidth instead of 15
+// (band scan). n multiple of 32. CW levels match hop_measure().
+uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip);
+// One frequency: gain check, retune, snapshot of `samples` words, meter
+// (fine or not). out->rssi = 0 if the snapshot failed (returns false).
+bool hop_read_bin(uint16_t mhz, uint32_t samples, bool fine, hop_reading_t *out);
 volatile uint32_t *hop_dump_ram(void);
 bool hop_gain_check(void);         // re-force the gain if it moved; true if rewritten
 

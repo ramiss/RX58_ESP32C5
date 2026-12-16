@@ -20,11 +20,13 @@ The host interface is specified in the
 covers the hardware, flashing, and how to integrate a host. The same  
 documentation is also on the [wiki](https://github.com/ramiss/RX58_ESP32C5/wiki).
 
-\> **Status: pre-release (firmware 0.9, interface v0.9.9).** RX5808 mode,  
+\> **Status: pre-release (firmware 0.11, interface v0.11).** RX5808 mode,  
 \> multi-channel mode and the bus extension are implemented and bench-tested  
 \> (see [What's verified](#whats-verified)), and the RSSI pin is matched to  
-\> real RX5808 modules ([RSSI curve](#rssi-curve)). Composite video is  
-\> planned (video mode) but not implemented yet.
+\> real RX5808 modules ([RSSI curve](#rssi-curve)). Firmware updates over  
+\> Wi-Fi (0.10) and the band scan for spectrum hosts (0.11, verified with a  
+\> VTX across 5665-5905 MHz) are bench-tested.  
+\> Composite video is planned (video mode) but not implemented yet.
 
 ## At a glance
 
@@ -39,6 +41,7 @@ documentation is also on the [wiki](https://github.com/ramiss/RX58_ESP32C5/wiki)
 | Digital RSSI | 1/16 dB, peak-hold per channel with the time of the peak |
 | Register read-back | Yes (RotorHazard's register check passes) |
 | Boot | Bus accepts frames 51 ms after power-on |
+| Firmware updates | USB, or over Wi-Fi from a phone without unplugging it ([Updating over Wi-Fi](#updating-over-wi-fi)) |
 | Supply | 5 V on the 5V pin, or USB-C |
 | Logic | **3.3 V, not 5 V tolerant** (level-shift 5 V hosts) |
 | Video | Planned (video mode); not in this firmware |
@@ -177,6 +180,39 @@ for you.
 \> `B` or the BOOT button instead), and open the serial port with DTR and  
 \> RTS low.
 
+\> **Flash the merged image, not the app image alone.** After a Wi-Fi  
+\> update the receiver runs from its second firmware slot, so writing  
+\> `RX58_ESP32C5-firmware.bin` at 0x10000 by hand changes nothing. The  
+\> merged image (and the flasher, and `pio run -t upload`) resets the slot  
+\> choice.
+
+### Updating over Wi-Fi
+
+From firmware 0.10 a receiver can be updated from a phone or PC while it  
+stays in the host. Boards with 0.9 or older need one USB flash first (0.10  
+changed the flash layout).
+
+1.  **Enter update mode**, either way:
+    *   **From a host that supports it** (EXT UPDATE, see the  
+        [datasheet](docs/RX58_ESP32C5_SPI_Interface.md#75-firmware-update-mode)).
+    *   **Any host:** power the receiver on four times in a row, each  
+        within 5 s of the last: cycle the host's power or the receiver's  
+        USB cable (about a second off, a second on), or press the XIAO's  
+        RESET button four times, about a second apart.
+2.  **Join the Wi-Fi network** `RX58-XXXX` with password `rx58update`.  
+    Most phones then open the update page by themselves; if not, browse to  
+    **http://192.168.4.1**.
+3.  **Drop in** `RX58_ESP32C5-firmware.bin` from the  
+    [release](https://github.com/ramiss/RX58_ESP32C5/releases) you want  
+    (not the merged image). The page checks the file, saves it and the  
+    receiver restarts into the new firmware.
+
+The receiver stops receiving while it is in update mode; the RSSI pin sits  
+at its no-signal level. It goes back to normal by itself after an update,  
+from the page's **Leave update mode** button, or after 10 minutes with no  
+upload. If the new firmware fails to start, the receiver goes back to the  
+previous one on its next power-on.
+
 ## Using it from a host
 
 ### Legacy hosts (no changes)
@@ -200,8 +236,9 @@ receivers can share DATA and CLOCK with separate SELECT lines.
 
 Every power-on starts in RX5808 mode. A host that wants more:
 
-1.  **Detect:** read register 0x0E. **0xC5009** means an RX58\_ESP32C5 (protocol  
-    0.9); a real RX5808 reads 0xFFFFF through a pull-up.
+1.  **Detect:** read register 0x0E. **0xC5xxx** means an RX58\_ESP32C5 with  
+    protocol version xxx (0xC500B = 0.11); a real RX5808 reads 0xFFFFF through  
+    a pull-up.
 2.  **Switch mode:** EXT write MODE = 1 (register 0x0E, data `0x00001`). The  
     switch happens in place in under 1 ms; confirm it by reading the INFO  
     block (mode byte = 1, "switching" flag clear).
@@ -216,7 +253,7 @@ Every power-on starts in RX5808 mode. A host that wants more:
 
 ```c
 // Sketch (host side). ext(sub, value) = write register 0x0E, (sub &lt;&lt; 16) | value.
-if (rx_read(0x0E) == 0xC5009) {
+if ((rx_read(0x0E) >> 12) == 0xC5) {
     ext(0x0, 1);                                   // MODE = multi-channel
     for (int s = 0; s &lt; 8; ++s) ext(0x1 + s, raceband[s]);
     for (;;) {                                     // every 5-10 ms
@@ -314,14 +351,14 @@ power, antenna orientation and the gate. Track tests are still to come.
 ## Behaviour reference
 
 | Power-on | RX5808 mode, 5865 MHz (register 0x01 default), gain 51, smoothing on, all registers at RTC6715 defaults; nothing is kept across power cycles |
-| Modes | 0 = RX5808 (one channel), 1 = multi-channel (up to 8 slots), 2 = video (not implemented: the request is ignored) |
+| Modes | 0 = RX5808 (one channel), 1 = multi-channel (up to 8 slots), 2 = video (not implemented: the request is ignored), 3 = band scan (per-bin peak and mean across 5180-5945 MHz, read as 64-byte pages); 4 = update (Wi-Fi firmware update, entered with EXT UPDATE or four quick power-ons, not with MODE) |
 | Mode switch | In place, no restart: applied in 0.03-0.8 ms |
 | RSSI pin | The RX5808 curve ([RSSI curve](#rssi-curve)): ~0.4 V with no signal to ~1.19 V; 0 V in power-down. In multi-channel mode it follows the RSSI-pin slot (EXT RSSI\_PIN\_SLOT, default slot 1); a legacy 0x01 write retunes that slot |
 | Gain | Fixed (index 51 by default; EXT GAIN overrides). The vendor AGC is off, so peaks aren't flattened. 51 keeps full sensitivity (within 1 dB of 60) and moves the clip point ~9 dB up |
 | Readings | Each is band power around the channel from 256-sample 10-bit snapshots at 80 MS/s; RX5808 mode averages 4 snapshots per reading |
 | Legacy register reads | Readings pause during a read's data bits: a ~5 ms gap per read at RotorHazard timing (hosts read right after a retune, so it doesn't affect lap timing). Extension block readouts don't pause readings |
 | Bus robustness | Glitch filters on all three lines; frames under 25 clocks and all-ones frames are ignored; a stuck SELECT can't stall the receiver |
-| USB console | 115200 baud (USB Serial/JTAG). `?` configuration, `T` statistics, `L` bus log, `B` reboot to the loader; more in `src/rx_bench.c` |
+| USB console | 115200 baud (USB Serial/JTAG). `?` configuration, `T` statistics, `L` bus log, `B` reboot to the loader, `W` Wi-Fi update mode, `Y 0|1|3` mode, `K p v` scan parameter; more in `src/rx_bench.c` |
 
 ## What's verified
 
@@ -361,7 +398,8 @@ The full test history is in the
     costs the timed quad about 2 dB.
 *   **RSSI curve accuracy:** matched to two RX5808 modules on one channel  
     (R3); thresholds still need calibrating per receiver, as with an RX5808.
-*   **No Wi-Fi** on the receiver chip: the radio is used as the receiver.
+*   **No Wi-Fi while receiving:** the radio is used as the receiver. Wi-Fi  
+    runs only in update mode, which stops receiving.
 *   **Undocumented hardware paths:** the firmware uses undocumented ESP32-C5  
     PHY and debug-capture features, so it is pinned to ESP-IDF 6.0.2.
 
@@ -378,7 +416,13 @@ python -m venv .venv
 .\tools\pio.ps1 run                                       # build the receiver
 .\tools\pio.ps1 run -t upload --upload-port COM7          # flash (no BOOT button needed)
 .\tools\pio.ps1 device monitor --port COM7                # console
+.\tools\flash.ps1 c5                                      # flash, port found by itself
+.\tools\flash.ps1 c6                                      # flash the C6 bus tester (tools/spi_host)
 ```
+
+`flash.ps1` asks each Espressif port which board it is, so the receiver and  
+the test host can both stay plugged in. VS Code has the same as tasks  
+(**Flash C5 receiver**, **Flash C6 bus tester**).
 
 The image is `.pio\build\xiao_c5\firmware.factory.bin`. The first build  
 downloads ESP-IDF into `%USERPROFILE%\.pio-c5`. Flash mode must stay DIO  

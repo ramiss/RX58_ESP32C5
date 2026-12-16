@@ -1,6 +1,10 @@
 # Name,   Type, SubType, Offset,   Size
 # The board file names Arduino's default_8MB.csv, which ESP-IDF builds don't
-# have. Single 3 MB app for now; OTA slots can be added later (8 MB flash).
-nvs,      data, nvs,     0x9000,   0x6000
+# have. Two 3 MB app slots for over-the-air updates (src/updater.c); 8 MB
+# flash leaves ~1.9 MB unused. USB uploads (and the merged image) write
+# ota_data_initial.bin, so they always boot ota_0 again.
+nvs,      data, nvs,     0x9000,   0x4000
+otadata,  data, ota,     0xd000,   0x2000
 phy_init, data, phy,     0xf000,   0x1000
-factory,  app,  factory, 0x10000,  0x300000
+ota_0,    app,  ota_0,   0x10000,  0x300000
+ota_1,    app,  ota_1,   0x310000, 0x300000
