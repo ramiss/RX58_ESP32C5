@@ -2,15 +2,21 @@
 
 **Datasheet for hosts of the ESP32-C5 RX5808 replacement receiver**
 
-Version 0.11 (draft), 2026-12-15. This document is licensed under
+Version 0.11.1 (draft), 2026-12-17. This document is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): anyone may
 implement this interface in host software under any license, including MIT.
 The receiver firmware itself is GPL-3.0-only and is a separate work.
 
-> **Status.** This is a specification written ahead of the firmware. Values
-> marked **[TBV]** are targets still to be verified on hardware; they may
-> change in version 1.0. Everything else follows the Richwave RTC6715 /
-> RX5808 behaviour that existing hosts rely on.
+> **This is the one reference for host developers.** Everything a host
+> needs is here: wiring, bus timing, registers, the extension, readout
+> blocks, units, a checklist of the mistakes hosts have actually made
+> (12.6), how to debug a host from the receiver's console (12.7), and the
+> host setups it has been tested with (12.8). The README only summarises it.
+>
+> **Status.** Matches firmware 0.11 and is bench-tested against it (13
+> lists what was verified when). Values still marked **[TBV]** are not yet
+> measured and may change in version 1.0. Legacy behaviour follows the
+> Richwave RTC6715 / RX5808 that existing hosts rely on.
 
 ---
 
@@ -130,6 +136,8 @@ DATA   ======A0==A1==A2==A3==RW==D0== ... =D18=D19=============
 - **Writes take effect when SELECT rises.**
 - **Extra clocks** after the 25th are ignored, so hosts that send 32-clock
   (4-byte) frames work.
+- **Every bit, including D19, must be held after its rising edge** (3.3).
+  Hardware SPI hosts: send 32 clocks, not a 25-bit transfer.
 - **Frames of fewer than 25 clocks** are discarded.
 - **A frame of all ones** (25 or more 1 bits) is ignored: it is what an
   undriven bus reads through a pull-up, not a command. (As a write it
@@ -147,7 +155,34 @@ DATA   ======A0==A1==A2==A3==RW==D0== ... =D18=D19=============
 | Time between frames (SELECT high) | 10 µs | - |
 
 Existing hosts range from about 1.1 kbit/s (FPVRaceOne, RotorHazard) to
-4 MHz hardware SPI; all are within range for writes.
+4 MHz hardware SPI; all are within range for writes, provided they meet
+the edge timing in 3.3.
+
+### 3.3 Edge timing (all frames)
+
+The C5 receives frames with an SPI slave peripheral, behind short input
+glitch filters, so it samples each bit a little **after** the CLOCK rising
+edge. DATA must still be valid then.
+
+| | Requirement | Tested |
+|---|---|---|
+| DATA setup before CLOCK rises | >= 125 ns | 125 ns (4 MHz, DATA changed on the falling edge) |
+| DATA hold after CLOCK rises | >= 125 ns: **change DATA only while CLOCK is low** | 125 ns |
+| CLOCK high / low | >= 125 ns each (4 MHz) | 125 ns |
+| Last CLOCK fall to SELECT rise | >= 125 ns | 125 ns to 1 µs |
+| SELECT high between frames | >= 10 µs | 10 µs |
+
+**Hardware SPI masters: send 32 clocks per write frame, never 25.** At
+the end of a transfer an SPI master may let DATA go (to idle or high
+impedance) right at the last clock edge, so the last bit has no hold time.
+In a 25-clock frame that bit is D19. An ESP32-C6 SPI master doing 25-bit
+transfers lost D19 on every frame: READ_SELECT (0xB0000) arrived as a write
+of 0 to SLOT3 (0x30000), so no readout ever started. With 32 clocks the
+last 7 clocks are padding, which the C5 ignores (3.1), and D19 is held like
+every other bit. The frame word is unchanged: bits 25-31 = 0.
+
+Bit-banged hosts that set DATA while CLOCK is low and hold it through the
+high phase meet this table at any speed up to 4 MHz.
 
 ---
 
@@ -752,6 +787,7 @@ depend on VTX power, orientation and gate geometry.
 | Band scan: one pass, defaults (383 bins) | 60 ms (measured 59.8 ms) |
 | Band scan: full readout, 15 pages | 7 ms at 4 MHz, 13 ms at 1 MHz (measured, request frames included); about 35 ms at 250 kHz |
 | Max bus clock | 4 MHz (writes and fast readout) |
+| DATA setup / hold around CLOCK rising | >= 125 ns each; hardware SPI: 32-clock write frames (3.3) |
 
 ---
 
@@ -845,6 +881,74 @@ reports no active slots (mask 0). Each bin is about 3.75 MHz wide (9.4),
 so a 20 MHz analog VTX shows as a hump several bins wide with the carrier
 on top, and a digital VTX shows as a flat plateau.
 
+### 12.6 Host checklist (mistakes hosts have made)
+
+Check a new host against this list before debugging anything else.
+
+1. **Write frames: 32 clocks on hardware SPI, never 25** (3.3). With a
+   25-bit transfer the master can let DATA go before the C5 samples D19.
+   Symptom: every write to sub 0x8-0xF lands as sub 0x0-0x7, READ_SELECT
+   becomes a SLOT3 write, and INFO always reads all ones.
+2. **Change DATA only while CLOCK is low** and hold it through the high
+   phase (3.3).
+3. **3.3 V logic only.** 5 V hosts need level shifters (2.2).
+4. **The readout is the very next frame after its request** (8). The C5
+   treats whatever frame comes next as the readout and drives DATA during
+   it, so a write sent in between is lost and both sides drive DATA (the
+   330 Ω resistor in 2.2 limits the current). Wait >= 50 µs after the
+   request's SELECT rise and >= 20 µs from SELECT low to the first clock.
+5. **Release DATA after the request** (input, pull-up) and drive it again
+   only >= 10 µs after the readout's SELECT rises. The C5 drives DATA only
+   while the readout frame's SELECT is low.
+6. **Check every CRC.** On an error, re-arm the same snapshot (0x80 + block;
+   0x83 + page << 8 for band-scan pages). A fresh request would start a new
+   interval and lose the old one.
+7. **Every power-on starts in RX5808 mode.** Request your mode after
+   detection, confirm it in INFO, and do it again whenever PEAKS seq
+   restarts at 1 or INFO shows another mode (7.4).
+8. **Update mode is INFO mode 4** (7.5). The receiver gets there by EXT
+   UPDATE or by four power-ons each within 5 s of the last, so a timer
+   that is power-cycled quickly can put it there. MODE writes are ignored
+   until it leaves by itself. Show the user that state; don't keep
+   reconfiguring and reporting the receiver as dead.
+9. **Retuning a slot** gives that slot a fresh interval from the next PEAKS
+   on (9.2, firmware 0.11 and later). Older firmware needs a host-side
+   guard.
+10. **Match the identify byte only** (0xC5 in bits 19-12 of register 0x0E)
+    and use the INFO capability bits (9.1) for features, not the version.
+
+### 12.7 Debugging a host
+
+The C5's USB console (115200 baud, USB Serial/JTAG) shows what the
+receiver actually received. Open it with DTR and RTS low (asserting them
+resets the chip), e.g. `pio device monitor --port COMx`, and send a
+command letter followed by Enter:
+
+| Command | Shows |
+|---|---|
+| `L` | Bus counters (`frames`, `writes`, `reads`, `requests`, `readouts`, `short`) and the last 16 frames as decoded: bit count, read/write, address, data |
+| `?` | Current mode, frequency, slots, gain, options, scan range |
+| `T` | Receiver statistics: readings/s, RSSI pin level, mode switches |
+
+Compare the logged frames with what the host meant to send:
+
+| Console shows | Likely cause |
+|---|---|
+| `frames` not rising | Wiring, power, SELECT never low, or 5 V logic |
+| `short` rising | Frames under 25 clocks (SELECT rising early) |
+| Data with a bit missing (e.g. 0x30000 for 0xB0000) | DATA hold time (3.3): use 32 clocks |
+| `requests` rising, `readouts` not | Something sits between request and readout (8), or the readout comes too soon |
+| `requests` = 0 and `bits=128 W addr=0xf` frames | The C5 never saw a READ_SELECT, so it takes the readout as a write |
+| `readouts` rising, host CRC fails | Readout timing or clock too fast for the wiring; try 1 MHz |
+
+### 12.8 Tested host setups
+
+| Host | Bus implementation | Result |
+|---|---|---|
+| RX58_ESP32C5 bench host (XIAO C6, tools/spi_host) | Bit-banged; 25-clock legacy and 32-clock fast frames, 0.25-4 MHz | All C1/C2/scan checks (firmware 0.11) |
+| FPVRaceOne (XIAO C6), unmodified | Bit-banged legacy frames, analog RSSI | Times laps (RX5808 mode) |
+| FPVRacePlus (XIAO C6) | ESP32-C6 SPI master, 1 MHz, multi-channel | Works with 32-clock write frames; 25-clock frames fail (12.6, item 1) |
+
 ---
 
 ## 13. Revision history
@@ -863,6 +967,7 @@ on top, and a digital VTX shows as a flat plateau.
 | 0.9.9 | 2026-10-23 | 10.3 measured instead of computed: without the antenna the receiver responds within about 2-3 ft at 25 mW (0.50 V at 24 in, 0.77 V at 2 in) and does not clip at 600 mW (0.65 V at 10 ft, 0.98 V at 6 in). A second quad 4 in away on an adjacent channel costs the timed quad about 2 dB. No interface change. |
 | 0.10 | 2026-12-15 | Firmware update over Wi-Fi (7.5): EXT UPDATE (sub 0xD), or three quick power-ons for legacy hosts. INFO: capability bit 4, mode 3 (update) with state and progress. Identify is now 0xC500A; hosts should match the 0xC5 byte only. |
 | 0.11 | 2026-12-15 | Band-scan mode (EXT MODE = 3, 7.2): the C5 sweeps a range of 1 MHz-grid bins (default 5181-5945 MHz, 2 MHz steps) with a narrow 32-point meter (about 3.75 MHz per bin), set by the new SCAN parameter register (sub 0xE). Block 3 (9.4) returns per-bin peak and mean as 64-byte CRC'd pages; READ_SELECT carries a page number in bits 8-14 (section 8). Capability bit 5. Update mode moves to INFO mode 4 (it was 3 in 0.10), and the legacy-host trigger needs four quick power-ons instead of three (fewer accidental entries on USB-powered receivers). Multi-channel fix: a slot whose frequency changes starts empty, and the first PEAKS interval after the change holds only readings at the new frequency (9.2). Identify is now 0xC500B. |
+| 0.11.1 | 2026-12-17 | Documentation only, no firmware or interface change. New 3.3 edge timing: DATA setup and hold >= 125 ns around CLOCK rising, and hosts using an SPI peripheral must send 32-clock write frames (a 25-bit ESP32-C6 SPI transfer lost D19 on every frame, found with FPVRacePlus). New 12.6 host checklist, 12.7 debugging a host from the receiver's console, 12.8 tested host setups. This document is now the single host reference; the status note no longer says it predates the firmware. |
 
 ---
 

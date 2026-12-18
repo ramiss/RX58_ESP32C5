@@ -379,6 +379,21 @@ Bench, 2026-12-15 (office, Mach3 VTX a few feet away, C6 test host):
   channels (~6 dB per step) are within quad-handling variation (R3 read 1.0
   and -5.2 dBFS minutes apart).
 
+## Host compatibility: FPVRacePlus and the 25th bit (2026-12-17)
+
+FPVRacePlus (XIAO C6, SPI master at 1 MHz) never got past detection: the
+receiver's bus log showed READ_SELECT 0xB0000 arriving as 0x30000 on every
+frame. Its 25-bit SPI transfers lost D19: the master lets DATA go at the
+end of a transfer, and the C5's SPI slave samples just after the rising
+edge. Fixed in the host with 32-clock write frames.
+
+Why it got through: the datasheet gave no hold time and even said 4 MHz
+hardware SPI was in range, and every bench test used the bit-banged C6
+host, which holds DATA through the high phase. Datasheet 0.11.1 adds edge
+timing (3.3), a host checklist (12.6), console debugging (12.7) and the
+tested host setups (12.8). A hardware-SPI host belongs in the bench suite
+before the next interface change.
+
 ## Flashing: why uploads avoid esptool's USB reset (2026-10-16)
 
 With ESP-IDF 6.0.2 firmware running, esptool's DTR/RTS reset of the USB
