@@ -72,7 +72,12 @@ uint16_t hop_measure(uint32_t first, uint32_t n, uint8_t *clip);
 uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip);
 // One frequency: gain check, retune, snapshot of `samples` words, meter
 // (fine or not). out->rssi = 0 if the snapshot failed (returns false).
-bool hop_read_bin(uint16_t mhz, uint32_t samples, bool fine, hop_reading_t *out);
+// gain 0 = the configured gain; any other value is used for this reading
+// only, and the configured gain is forced again before returning. flip
+// (fine meter only): tune the LO on the other side of the bin, which moves
+// the mixer image from 20 MHz on one side of the bin to the other. Band
+// scan only (multi-channel and RX5808 modes have their own loops).
+bool hop_read_bin(uint16_t mhz, uint32_t samples, bool fine, uint8_t gain, bool flip, hop_reading_t *out);
 volatile uint32_t *hop_dump_ram(void);
 bool hop_gain_check(void);         // re-force the gain if it moved; true if rewritten
 

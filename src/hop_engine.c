@@ -87,6 +87,9 @@ static int16_t s_cr[8], s_ci[8];
 // Fine meter (band scan): the same bin with a 32-tap window (2.5 MHz bins).
 #define FINE_TAPS 32
 static int16_t s_fr[FINE_TAPS], s_fi[FINE_TAPS];
+// The same for the LO on the other side of the bin (band scan's image
+// check): the bin sits at the opposite fs/8.
+static int16_t s_ffr[FINE_TAPS], s_ffi[FINE_TAPS];
 // round(256 * log2(1 + i / 256))
 static uint8_t s_log2_frac[256];
 
@@ -118,6 +121,8 @@ static void build_meter(void)
         double ph = -2.0 * M_PI * (bin * FINE_TAPS / 8) * j / FINE_TAPS;
         s_fr[j] = (int16_t)lround(16384.0 * w * cos(ph));
         s_fi[j] = (int16_t)lround(16384.0 * w * sin(ph));
+        s_ffr[j] = s_fr[j];             // cos is even, sin odd
+        s_ffi[j] = (int16_t)-s_fi[j];
     }
 }
 
@@ -295,7 +300,8 @@ IRAM_ATTR uint16_t hop_measure(uint32_t first, uint32_t n, uint8_t *clip)
 // lower (a quarter of the bandwidth).
 #define RSSI_OFFSET_FINE (RSSI_OFFSET + 193)
 
-IRAM_ATTR uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip)
+static IRAM_ATTR uint16_t measure_fine(uint32_t first, uint32_t n, uint8_t *clip,
+                                       const int16_t *fr, const int16_t *fi)
 {
     const uint32_t *x = (const uint32_t *)DUMP_RAM + first;
     n &= ~(uint32_t)(FINE_TAPS - 1);
@@ -318,8 +324,8 @@ IRAM_ATTR uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip)
         for (int j = 0; j < FINE_TAPS; ++j) {
             uint32_t w = x[b + j];
             int32_t i = sext10(w) - di, q = sext10(w >> 10) - dq;
-            xr += i * s_fr[j] - q * s_fi[j];
-            xi += i * s_fi[j] + q * s_fr[j];
+            xr += i * fr[j] - q * fi[j];
+            xi += i * fi[j] + q * fr[j];
         }
         acc += (uint64_t)((int64_t)xr * xr) + (uint64_t)((int64_t)xi * xi);
     }
@@ -328,16 +334,31 @@ IRAM_ATTR uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip)
     return r < 1 ? 1 : (r > 65535 ? 65535 : (uint16_t)r);
 }
 
-bool hop_read_bin(uint16_t mhz, uint32_t samples, bool fine, hop_reading_t *out)
+IRAM_ATTR uint16_t hop_measure_fine(uint32_t first, uint32_t n, uint8_t *clip)
+{
+    return measure_fine(first, n, clip, s_fr, s_fi);
+}
+
+bool hop_read_bin(uint16_t mhz, uint32_t samples, bool fine, uint8_t gain, bool flip, hop_reading_t *out)
 {
     const uint32_t a = ccount();
-    if (hop_gain_check()) s_stats.gain_rewrites++;
-    hop_tune(hop_lo_mhz(mhz));
+    const bool override = gain && gain != s_cfg.gain;
+    flip = flip && fine;
+    // Gain first: the retune (~60 us) gives it time to settle.
+    if (override) phy_force_rx_gain(true, gain);
+    else if (hop_gain_check()) s_stats.gain_rewrites++;
+    const uint32_t lo = !flip ? hop_lo_mhz(mhz)
+                      : s_cfg.lo_side < 0 ? mhz + HOP_IF_MHZ : mhz - HOP_IF_MHZ;
+    hop_tune(lo);
     if (s_cfg.settle_us) esp_rom_delay_us(s_cfg.settle_us);
     const bool ok = hop_capture(samples, NULL);
     out->t_us = 0;
     out->clip = 0;
-    out->rssi = !ok ? 0 : fine ? hop_measure_fine(0, samples, &out->clip) : hop_measure(0, samples, &out->clip);
+    out->rssi = !ok    ? 0
+              : flip   ? measure_fine(0, samples, &out->clip, s_ffr, s_ffi)
+              : fine   ? hop_measure_fine(0, samples, &out->clip)
+                       : hop_measure(0, samples, &out->clip);
+    if (override) phy_force_rx_gain(true, s_cfg.gain);
     if (!ok) s_stats.timeouts++;
     stat_add(&s_stats.slot, ccount() - a);
     return ok;

@@ -42,6 +42,7 @@
 
 #include "rx_bench.h"
 #include "bench_link.h"
+#include "bus_update.h"
 #include "dlboot.h"
 #include "hop_engine.h"
 #include "receiver.h"
@@ -58,7 +59,9 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
+#include "esp_app_desc.h"
 #include "esp_cpu.h"
+#include "esp_ota_ops.h"
 #include "esp_rom_sys.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -82,12 +85,13 @@ static rx_stats_t s_st;
 static void ext(uint32_t sub, uint32_t value) { regs_write(REG_EXT, (sub << 16) | (value & 0xffffu)); }
 
 // Stop the radio (the dump writer first, as for the ROM loader) and restart
-// into update mode: the access point needs the radio set up normally.
-static void enter_update_mode(void)
+// into update mode: the access point needs the radio set up normally, and
+// the bus update needs a bus that keeps running during flash writes.
+static void enter_update_mode(bool bus)
 {
     rf_min_writer_stop();
     (void)esp_wifi_stop();
-    updater_restart_into();
+    updater_restart_into(bus);
 }
 
 static void print_config(void)
@@ -97,9 +101,9 @@ static void print_config(void)
     printf("OK cfg mode=%u mhz=%u reg01_mhz=%lu gain=%u per_reading=%u slots=", receiver_mode(), receiver_mhz(),
            (unsigned long)regs_mhz(), e.gain ? e.gain : RX_DEFAULT_GAIN, receiver_per_reading());
     for (int s = 0; s < REGS_SLOTS; ++s) printf("%s%u", s ? "," : "", e.slot_mhz[s]);
-    printf(" pin_slot=%u smoothing=%u scan=%u-%u/%u stream=%d rf=%d powered_down=%d\n", e.pin_slot,
+    printf(" pin_slot=%u smoothing=%u scan=%u-%u/%u stream=%d rf=%d powered_down=%d fw=%s part=%s\n", e.pin_slot,
            e.options & OPT_SMOOTHING, e.scan_start, e.scan_end, e.scan_step, s_streaming, s_up,
-           receiver_powered_down());
+           receiver_powered_down(), esp_app_get_description()->version, esp_ota_get_running_partition()->label);
 }
 
 static void print_bus(void)
@@ -217,7 +221,7 @@ static void handle_line(char *line)
         printf("OK pins data(D10)=%d sel(D8)=%d clk(D1)=%d\n", gpio_get_level(BUS_PIN_DATA),
                gpio_get_level(BUS_PIN_SEL), gpio_get_level(BUS_PIN_CLK));
         return;
-    case 'W': enter_update_mode(); return;
+    case 'W': enter_update_mode(false); return;
     case '?': break;
     default: printf("ERR unknown command '%c'\n", cmd); return;
     }
@@ -289,14 +293,16 @@ static void rx_task(void *arg)
         if (now >= next_console) {
             poll_console();
             // EXT UPDATE from the host (a leave request is for update mode).
-            if (regs_take_update_request() == UPDATE_ENTER) enter_update_mode();
+            const int req = regs_take_update_request();
+            if (req == UPDATE_ENTER || req == UPDATE_ENTER_BUS) enter_update_mode(req == UPDATE_ENTER_BUS);
             next_console = now + 1000;
         }
         if (!s_up) { vTaskDelay(1); continue; }
         const uint32_t c0 = esp_cpu_get_cycle_count();
         if (!receiver_step(&r)) { vTaskDelay(1); continue; }
         // Readings arrive: a freshly updated image works, keep it (rollback).
-        if (r.n) updater_mark_valid();
+        // Band scan has no r[] readings; it counts the bins read in snaps.
+        if (r.n || (r.mode == MODE_SCAN && r.snaps)) updater_mark_valid();
         const uint32_t dc = esp_cpu_get_cycle_count() - c0;
         const int64_t t = esp_timer_get_time();
         s_st.steps++;
@@ -336,12 +342,14 @@ void rx_bench_main(void)
     // The bus first (datasheet 11: frames accepted within ~150 ms of power-on;
     // hosts tune once at their own boot). Frames that arrive while the radio
     // starts are kept in the register file and applied once it is up.
-    esp_err_t bus_err = bus_init();
+    const bool bus_update = updater_bus_requested();     // EXT UPDATE = 0xB108 in the last run
+    esp_err_t bus_err = bus_init(bus_update);
     printf(bus_err == ESP_OK ? "OK bus up at %lld ms\n" : "ERR bus init failed at %lld ms\n",
            esp_timer_get_time() / 1000);
     // Update mode instead of the receiver: requested by the last run (EXT
     // UPDATE, console W) or four quick power-ons/resets.
     if (updater_boot_check()) updater_main();
+    if (bus_update) bus_update_main();
     const hop_config_t hc = {.gain = RX_DEFAULT_GAIN, .skip = HOP_SKIP_CKGEN | HOP_SKIP_FREQMEM,
                              .lo_side = -1, .mirrored = 1, .samples = 256};
     esp_err_t err = hop_init(&hc);

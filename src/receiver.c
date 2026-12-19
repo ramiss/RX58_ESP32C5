@@ -113,6 +113,7 @@ static uint8_t s_scan_step = 2;
 static uint16_t s_scan_passes;
 static bool s_scan_clip, s_scan_missed = true, s_scan_first = true;
 static unsigned s_scan_pos;             // next bin (task only)
+static uint16_t s_scan_last[SCAN_MAX_BINS]; // this pass's readings, 0 = none (task only)
 static uint16_t s_scan_seq;
 // Frozen snapshot (ISR only, built on a request).
 static struct {
@@ -162,6 +163,7 @@ static void scan_reset(const ext_state_t *e, bool entering)
     }
     portEXIT_CRITICAL(&s_pk_mux);
     s_scan_pos = 0;
+    memset(s_scan_last, 0, sizeof s_scan_last);
 }
 
 static void scan_record(unsigned bin, uint16_t v, bool clip)
@@ -183,14 +185,16 @@ static void scan_record(unsigned bin, uint16_t v, bool clip)
     portEXIT_CRITICAL(&s_pk_mux);
 }
 
-// A meter reading (16 * (dBFS + 100) at the gain in use) referred to the
-// input: as it would read at RX_REF_GAIN. 0 stays 0 ("no reading").
-static uint16_t input_level(uint16_t raw)
+// A meter reading (16 * (dBFS + 100) at gain g) referred to the input: as
+// it would read at RX_REF_GAIN. 0 stays 0 ("no reading").
+static uint16_t input_level_at(uint16_t raw, uint8_t g)
 {
     if (!raw) return 0;
-    const int32_t v = (int32_t)raw + 16 * ((int32_t)RX_REF_GAIN - (int32_t)s_cfg.gain);
+    const int32_t v = (int32_t)raw + 16 * ((int32_t)RX_REF_GAIN - (int32_t)g);
     return (uint16_t)(v < 1 ? 1 : v > 0xffff ? 0xffff : v);
 }
+
+static uint16_t input_level(uint16_t raw) { return input_level_at(raw, s_cfg.gain); }
 
 static uint16_t smooth(unsigned slot, uint16_t v)
 {
@@ -385,6 +389,73 @@ static bool step_multi(rx_result_t *out)
     return true;
 }
 
+// One scan bin. A clipped snapshot means a strong signal somewhere in the
+// 80 MHz capture overloaded the receiver; the distortion puts false energy
+// into the bin (a one-sided hump with a cliff ~20-30 MHz above a close VTX,
+// and a notch 10 MHz below it, where the products fold back onto the
+// carrier). So a clipped bin is measured again at lower gain, down to
+// SCAN_GAIN_MIN, and the last reading counts. Band scan only: the other
+// modes never take this path. *gain_used: the gain of the returned reading.
+#define SCAN_GAIN_STEP  15              // gain indices (~15 dB) per retry
+#define SCAN_GAIN_MIN   21
+#define SCAN_RETRIES    3
+static void scan_read_bin(uint16_t mhz, hop_reading_t *r, uint8_t *gain_used)
+{
+    uint8_t g = s_cfg.gain;
+    (void)hop_read_bin(mhz, SCAN_SAMPLES, true, 0, false, r);
+    for (unsigned t = 0; t < SCAN_RETRIES && r->rssi && r->clip && g > SCAN_GAIN_MIN; ++t) {
+        const uint8_t lower = g > SCAN_GAIN_MIN + SCAN_GAIN_STEP ? (uint8_t)(g - SCAN_GAIN_STEP) : SCAN_GAIN_MIN;
+        hop_reading_t again;
+        while (bus_slow_frame_active()) {}
+        if (!hop_read_bin(mhz, SCAN_SAMPLES, true, lower, false, &again) || !again.rssi) break;
+        *r = again;
+        g = lower;
+    }
+    *gain_used = g;
+}
+
+// Image check. With the LO 10 MHz below the bin, a signal 20 MHz below the
+// bin leaks in about 38 dB down: a close VTX shows an echo 20 MHz above
+// itself. With the LO above the bin the image is 20 MHz above it instead, so
+// a real signal reads the same both ways and an echo only one way: a bin
+// that may be an echo is measured again with the LO flipped, and the lower
+// reading counts. "May be": it shows something, and the bins around 20 MHz
+// below it read at least SCAN_IMAGE_MARGIN higher in this pass (the sweep
+// goes upward, so they are already measured), or lie below the range.
+#define SCAN_IMAGE_SHOWS   (SCAN_OFFSET + 4 * 30)   // count 30, ~4 dB over the floor
+#define SCAN_IMAGE_MARGIN  (25 * 16)                // 1/16 dB
+
+// Highest reading this pass within 20 +-2 MHz below the bin; -1 if that is
+// below the scan range (unknown).
+static int32_t scan_image_source(unsigned bin)
+{
+    const int32_t step = s_scan_step;
+    const int32_t off = (int32_t)bin * step - 20;   // image, MHz above START
+    if (off < 0) return -1;
+    int32_t jlo = off - 2 <= 0 ? 0 : (off - 2 + step - 1) / step;
+    int32_t jhi = (off + 2) / step;
+    if (jlo > jhi) jlo = jhi = (off + step / 2) / step;
+    if (jhi >= (int32_t)bin) jhi = (int32_t)bin - 1;
+    uint16_t m = 0;
+    for (int32_t j = jlo; j <= jhi; ++j)
+        if (s_scan_last[j] > m) m = s_scan_last[j];
+    return m;
+}
+
+static uint16_t scan_image_check(unsigned bin, uint16_t mhz, uint16_t v, uint8_t g, uint8_t *clip)
+{
+    if (v < SCAN_IMAGE_SHOWS) return v;
+    const int32_t src = scan_image_source(bin);
+    if (src >= 0 && src < (int32_t)v + SCAN_IMAGE_MARGIN) return v;
+    hop_reading_t f;
+    while (bus_slow_frame_active()) {}
+    if (!hop_read_bin(mhz, SCAN_SAMPLES, true, g, true, &f) || !f.rssi) return v;
+    const uint16_t vf = input_level_at(f.rssi, g);
+    if (vf >= v) return v;
+    *clip = f.clip;
+    return vf;
+}
+
 // Band scan: SCAN_PER_STEP bins of the sweep, then back to apply_changes()
 // and the console. Readings go into the working interval (no smoothing:
 // one bin's readings are a whole pass apart).
@@ -392,16 +463,24 @@ static bool step_scan(rx_result_t *out)
 {
     out->mode = MODE_SCAN;
     out->n = 0;
+    out->snaps = 0;                     // bins read (rx_bench: confirms a new image)
     for (unsigned k = 0; k < SCAN_PER_STEP; ++k) {
         // A snapshot masks interrupts for ~7 us: not during a slow read.
         while (bus_slow_frame_active()) {}
         const unsigned bin = s_scan_pos;
         hop_reading_t r;
-        (void)hop_read_bin((uint16_t)(s_scan_start + bin * s_scan_step), SCAN_SAMPLES, true, &r);
+        uint8_t g;
+        const uint16_t mhz = (uint16_t)(s_scan_start + bin * s_scan_step);
+        scan_read_bin(mhz, &r, &g);
+        s_scan_last[bin] = 0;
         if (r.rssi) {
-            scan_record(bin, input_level(r.rssi), r.clip > 0);
+            const uint16_t v = scan_image_check(bin, mhz, input_level_at(r.rssi, g), g, &r.clip);
+            s_scan_last[bin] = v;
+            // Clipped now means: still clipped at the lowest retry gain.
+            scan_record(bin, v, r.clip > 0);
             if (r.clip) s_overload = true;
             s_rate_count++;
+            out->snaps++;
         }
         if (++s_scan_pos >= s_scan_bins) {
             s_scan_pos = 0;
@@ -462,7 +541,7 @@ static IRAM_ATTR size_t block_info(uint8_t *b)
     b[i++] = 0xC5;
     b[i++] = (REGS_IDENTIFY >> 8) & 0xfu;            // protocol major
     b[i++] = REGS_IDENTIFY & 0xffu;                  // protocol minor
-    b[i++] = CAP_MULTI | CAP_FAST_READ | CAP_READ_BACK | CAP_UPDATE | CAP_SCAN;
+    b[i++] = CAP_MULTI | CAP_FAST_READ | CAP_READ_BACK | CAP_UPDATE | CAP_SCAN | CAP_BUS_UPDATE;
     put16(b, &i, RX_FW_VERSION);
     b[i++] = s_mode;
     const bool switching = e.mode != s_mode && e.mode != MODE_VIDEO;

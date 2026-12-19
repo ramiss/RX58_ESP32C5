@@ -37,12 +37,14 @@
 #include "nvs_flash.h"
 
 #define RTC_MAGIC   0x55AD0A7Eu
+#define RTC_MAGIC_BUS 0x55ADB108u
 #define NVS_NS      "updater"
 #define NVS_KEY     "boots"
 #define FW_FILE     "RX58_ESP32C5-firmware.bin"
 
 // INFO byte 10 in update mode.
-enum { ST_WAITING = 0, ST_CONNECTED = 1, ST_RECEIVING = 2, ST_VERIFYING = 3, ST_DONE = 4, ST_ERROR = 0xFF };
+enum { ST_WAITING = UPD_WAITING, ST_CONNECTED = UPD_CONNECTED, ST_RECEIVING = UPD_RECEIVING,
+       ST_VERIFYING = UPD_VERIFYING, ST_DONE = UPD_DONE, ST_ERROR = UPD_ERROR };
 
 // Survives esp_restart(): the request from the last run.
 static RTC_NOINIT_ATTR uint32_t s_rtc_request;
@@ -84,6 +86,11 @@ static void clear_boots_task(void *arg)
     vTaskDelete(NULL);
 }
 
+bool updater_bus_requested(void)
+{
+    return esp_reset_reason() == ESP_RST_SW && s_rtc_request == RTC_MAGIC_BUS;
+}
+
 bool updater_boot_check(void)
 {
     const esp_reset_reason_t why = esp_reset_reason();
@@ -110,12 +117,12 @@ bool updater_boot_check(void)
     return requested || quick;
 }
 
-void updater_restart_into(void)
+void updater_restart_into(bool bus)
 {
-    printf("OK update mode: restarting into it\n");
+    printf("OK %s mode: restarting into it\n", bus ? "bus-update" : "update");
     fflush(stdout);
     vTaskDelay(pdMS_TO_TICKS(20));
-    s_rtc_request = RTC_MAGIC;
+    s_rtc_request = bus ? RTC_MAGIC_BUS : RTC_MAGIC;
     esp_restart();
 }
 
@@ -132,7 +139,7 @@ void updater_mark_valid(void)
 
 // ------------------------------------------------------------- bus: INFO
 
-static IRAM_ATTR uint16_t crc16(const uint8_t *p, size_t n)
+IRAM_ATTR uint16_t updater_crc16(const uint8_t *p, size_t n)
 {
     // CRC-16/CCITT-FALSE, as the receiver's blocks (datasheet 8).
     uint16_t c = 0xffff;
@@ -143,30 +150,34 @@ static IRAM_ATTR uint16_t crc16(const uint8_t *p, size_t n)
     return c;
 }
 
-// Runs in the SPI interrupt (READ_SELECT).
-static IRAM_ATTR size_t build_block(uint32_t select, uint8_t *b)
+IRAM_ATTR size_t updater_info_block(uint8_t *b, uint8_t state, uint16_t progress)
 {
-    if ((select & READ_BLOCK_MASK) != 0) return 0;
-    const uint16_t progress = s_progress;
     size_t i = 0;
     b[i++] = 0xC5;
     b[i++] = (REGS_IDENTIFY >> 8) & 0xfu;
     b[i++] = REGS_IDENTIFY & 0xffu;
-    b[i++] = CAP_MULTI | CAP_FAST_READ | CAP_READ_BACK | CAP_UPDATE | CAP_SCAN;
+    b[i++] = CAP_MULTI | CAP_FAST_READ | CAP_READ_BACK | CAP_UPDATE | CAP_SCAN | CAP_BUS_UPDATE;
     b[i++] = RX_FW_VERSION & 0xffu;
     b[i++] = RX_FW_VERSION >> 8;
     b[i++] = MODE_UPDATE;
     b[i++] = 0x02;                       // flags: RSSI not valid
     b[i++] = 0;                          // frequency: none
     b[i++] = 0;
-    b[i++] = s_state;
+    b[i++] = state;
     b[i++] = 0;                          // gain: none
     b[i++] = (uint8_t)progress;
     b[i++] = (uint8_t)(progress >> 8);
-    const uint16_t c = crc16(b, i);
+    const uint16_t c = updater_crc16(b, i);
     b[i++] = (uint8_t)c;
     b[i++] = (uint8_t)(c >> 8);
     return i;
+}
+
+// Runs in the SPI interrupt (READ_SELECT).
+static IRAM_ATTR size_t build_block(uint32_t select, uint8_t *b)
+{
+    if ((select & READ_BLOCK_MASK) != 0) return 0;
+    return updater_info_block(b, s_state, s_progress);
 }
 
 // ------------------------------------------------------------------ Wi-Fi
@@ -348,7 +359,7 @@ static esp_err_t fail(httpd_req_t *req, const char *status, const char *msg)
 #define HEAD_BYTES (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t))
 
 // NULL if the start of the file is this firmware's application image.
-static const char *check_image(const uint8_t *b, size_t n, size_t total)
+const char *updater_check_image(const uint8_t *b, size_t n, size_t total)
 {
     if (n < HEAD_BYTES) return "That file is too short to be firmware. Use " FW_FILE ".";
     const esp_image_header_t *h = (const esp_image_header_t *)b;
@@ -397,7 +408,7 @@ static esp_err_t h_update(httpd_req_t *req)
         if (n <= 0) return fail(req, "408 Request Timeout", "Upload failed: the connection dropped. Try again.");
         got += (size_t)n;
     }
-    const char *why = check_image(s_buf, got, total);
+    const char *why = updater_check_image(s_buf, got, total);
     if (why) {
         drain(req, total - got);
         return fail(req, "400 Bad Request", why);

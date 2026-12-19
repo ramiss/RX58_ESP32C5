@@ -40,6 +40,7 @@ static volatile bool s_changed;
 static volatile int s_update_req = UPDATE_NONE;
 static volatile int64_t s_mode_write_us;
 static regs_select_cb_t s_select_cb;
+static regs_update_cb_t s_update_cb;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static IRAM_ATTR uint32_t decode_mhz(void)
@@ -76,6 +77,7 @@ static IRAM_ATTR void ext_write(uint32_t data)
     if (sub == EXT_UPDATE) {
         // Acted on by the firmware's task (it restarts), not here.
         if (v == UPDATE_MAGIC) s_update_req = UPDATE_ENTER;
+        else if (v == UPDATE_MAGIC_BUS) s_update_req = UPDATE_ENTER_BUS;
         else if (v == 0) s_update_req = UPDATE_LEAVE;
         return;
     }
@@ -123,6 +125,7 @@ IRAM_ATTR bool regs_write(uint32_t addr, uint32_t data)
     data &= 0xfffffu;
     if (addr == REG_STATE) { regs_reset(); return true; }
     if (addr == REG_EXT) { ext_write(data); return true; }
+    if (s_update_cb && (addr == REG_UPDATE_DATA || addr == REG_UPDATE_CTRL)) s_update_cb(addr, data);
     portENTER_CRITICAL_SAFE(&s_mux);
     const uint32_t old = s_regs[addr];
     s_regs[addr] = data;
@@ -147,6 +150,8 @@ IRAM_ATTR uint32_t regs_read(uint32_t addr)
 }
 
 void regs_set_select_cb(regs_select_cb_t cb) { s_select_cb = cb; }
+
+void regs_set_update_cb(regs_update_cb_t cb) { s_update_cb = cb; }
 
 int64_t regs_mode_write_us(void) { return s_mode_write_us; }
 

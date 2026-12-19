@@ -22,12 +22,13 @@ checklist (section 12.6). This README covers the hardware and flashing,
 and summarises host integration. The same documentation is also on the  
 [wiki](https://github.com/ramiss/RX58_ESP32C5/wiki).
 
-\> **Status: pre-release (firmware 0.11, interface v0.11).** RX5808 mode,  
+\> **Status: pre-release (firmware 0.12, interface v0.12).** RX5808 mode,  
 \> multi-channel mode and the bus extension are implemented and bench-tested  
 \> (see [What's verified](#whats-verified)), and the RSSI pin is matched to  
 \> real RX5808 modules ([RSSI curve](#rssi-curve)). Firmware updates over  
 \> Wi-Fi (0.10) and the band scan for spectrum hosts (0.11, verified with a  
-\> VTX across 5665-5905 MHz) are bench-tested.  
+\> VTX across 5665-5905 MHz) are bench-tested, and so are updates over the  
+\> 3-wire bus (0.12).  
 \> Composite video is planned (video mode) but not implemented yet.
 
 ## At a glance
@@ -215,6 +216,13 @@ from the page's **Leave update mode** button, or after 10 minutes with no
 upload. If the new firmware fails to start, the receiver goes back to the  
 previous one on its next power-on.
 
+### Updating from the host, over the bus
+
+From firmware 0.12 a host that has the image itself (for example, FPV  
+Scanner Plus, which gets it from its phone app) can write it to the receiver  
+over the same 3 wires, with no Wi-Fi. This needs support in the host:  
+[datasheet 7.6](docs/RX58_ESP32C5_SPI_Interface.md#76-firmware-update-over-the-bus).
+
 ## Using it from a host
 
 ### Legacy hosts (no changes)
@@ -242,7 +250,7 @@ drop the last bit (datasheet 3.3).
 Every power-on starts in RX5808 mode. A host that wants more:
 
 1.  **Detect:** read register 0x0E. **0xC5xxx** means an RX58\_ESP32C5 with  
-    protocol version xxx (0xC500B = 0.11); a real RX5808 reads 0xFFFFF through  
+    protocol version xxx (0xC500C = 0.12); a real RX5808 reads 0xFFFFF through  
     a pull-up.
 2.  **Switch mode:** EXT write MODE = 1 (register 0x0E, data `0x00001`). The  
     switch happens in place in under 1 ms; confirm it by reading the INFO  

@@ -21,6 +21,7 @@ bench results, dead ends and lessons. For using the receiver, see the
 | D | Video mode (C5VRX CVBS path) with gain-ranged 4-bit RSSI | On hold (user decision 2026-10-18: finish everything else first) |
 | E | Firmware update over Wi-Fi (update mode, two OTA slots, rollback) | **Done 2026-12-15** (firmware 0.11): four quick USB power-ons enter update mode; AP, page, upload, restart into the new slot and C1 18/18 on it all work. Rollback of a broken image not exercised |
 | F | Band scan for spectrum hosts (MODE 3, block 3 pages) + multi-channel slot-retune fix | **Done 2026-12-15** (firmware 0.11): C1 18/18, C2 37/37 incl. slot retune, scan 7/7, VTX verified 5665-5905 MHz |
+| G | Firmware update over the 3-wire bus (no Wi-Fi) | **Done 2026-12-19** (firmware 0.12): 23/23, the 60 s timeout and a power cycle halfway |
 
 Key decisions:
 - **Modes (2026-10-17).** Video and full-range RSSI can't share the radio's
@@ -393,6 +394,70 @@ host, which holds DATA through the high phase. Datasheet 0.11.1 adds edge
 timing (3.3), a host checklist (12.6), console debugging (12.7) and the
 tested host setups (12.8). A hardware-SPI host belongs in the bench suite
 before the next interface change.
+
+## Band scan: false hump around a close VTX (2026-12-18)
+
+FPVScannerPlus showed a close VTX as a wide hump with a sharp cliff above
+it, then (VTX moved) a notch about 10 MHz below it. The Dec-15 bench scan
+had the same cliff (VTX on 5732: count 113 at 5753, 35 at 5755). Cause:
+overload, not the VTX. Each bin's snapshot is tens of MHz wide; a clipping
+carrier inside it spreads distortion into the bin until it leaves the
+snapshot (the cliff). The notch is the bin where the carrier sits at fs/4
+of the capture: I/Q clipping products land at (4k+1) times the carrier
+offset, which all alias back onto fs/4, so none reach the bin.
+
+Firmware 0.11.1: a clipped scan bin is measured again at lower gain (-15
+per retry, floor 21, at most 3 retries), input-referred as usual. Only
+scan mode: hop_read_bin() takes a one-reading gain and restores the
+configured gain; RX5808 and multi-channel modes never call it. In the
+app the VTX then looked realistic (R4, 2026-12-18), which uncovered the
+mixer-image echo ~40 dB down, 20 MHz above it (rejection measured 38 dB).
+
+Image fix, same version: a bin that shows something (count >= 30) and has
+a 25 dB stronger reading 20 +-2 MHz below it in the same pass (or lies
+within 20 MHz of START) is measured again with the LO 10 MHz above the bin
+(meter tables for the opposite fs/8), and the lower reading counts. The
+LO-above side had never been used before: check on the bench that a real
+carrier reads the same both ways.
+
+Also in 0.11.1: a Wi-Fi-updated image was confirmed (rollback cancelled)
+only by RX5808 or multi-channel readings; one used only for band scan
+would have rolled back at its next restart. Scan bins now count too.
+
+## Firmware update over the bus (2026-12-19)
+
+For FPV Scanner Plus, whose C6 gets the image over Bluetooth. Firmware 0.12,
+datasheet 7.6, `src/bus_update.c`. Wi-Fi update mode is unchanged and stays
+the fallback.
+
+- **A separate boot,** like the Wi-Fi update (an RTC flag with its own
+  value), so the receiver's path is untouched and nothing else uses the CPU.
+- **The bus keeps running during flash writes.** By default ESP-IDF masks the
+  SPI slave's interrupt while flash is busy. In this mode the bus is started
+  with a flash-safe interrupt, and everything it calls is in RAM. Normal boots
+  keep the old interrupt setting. Bench: 17,408 status reads answered during
+  flash writes, none failed.
+- **Lost frames in long streams.** The first bench run rejected most blocks:
+  at 1 MHz with 15 us gaps about 5 of 2050 frames never arrived (none short or
+  damaged). Raising the SPI interrupt to level 2, ahead of the tick and USB,
+  fixed it from 15 us up. At 10-12 us frames are still lost, so the datasheet
+  asks for 20 us. The earlier back-to-back test (10 frames) was too short to
+  show this, and a PC simulation can't.
+- **Glitch filters: the default (PLL) clock.** Wi-Fi never starts in this mode,
+  and filters enabled before Wi-Fi once blocked the pins (C1), so the crystal
+  clock was tried first: every 4 MHz readout failed. The PLL clock works here.
+- **Found on the way:** `drive()` (legacy read-back) was linked into flash,
+  though the GPIO interrupt runs during flash writes. A legacy read in the few
+  ms of a flash write (boot counter, 5 s after power-on) could have crashed
+  the receiver. Now in RAM.
+- **Bench:** `spi_host.py bus-update` 23/23 (1 MHz, 20 us gaps): refusals,
+  faulty blocks, abort, full 1.03 MB image with 0 retries into the other slot.
+  111 ms to send a block, 68 ms to write it (worst 78), verify 0.7 s, so about
+  45 s of bus and flash time. `--power-cycle`: unplugged after 126 of 252
+  blocks, the C5 started the old firmware from its old slot.
+- **On a PC:** `bus_update.c` and `regs.c` against a simulated flash and clock,
+  for what the bench can't force (aborts during a write and a verify, flash
+  write errors).
 
 ## Flashing: why uploads avoid esptool's USB reset (2026-10-16)
 

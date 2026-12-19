@@ -2,7 +2,7 @@
 
 **Datasheet for hosts of the ESP32-C5 RX5808 replacement receiver**
 
-Version 0.11.1 (draft), 2026-12-17. This document is licensed under
+Version 0.12 (draft), 2026-12-19. This document is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): anyone may
 implement this interface in host software under any license, including MIT.
 The receiver firmware itself is GPL-3.0-only and is a separate work.
@@ -13,8 +13,9 @@ The receiver firmware itself is GPL-3.0-only and is a separate work.
 > (12.6), how to debug a host from the receiver's console (12.7), and the
 > host setups it has been tested with (12.8). The README only summarises it.
 >
-> **Status.** Matches firmware 0.11 and is bench-tested against it (13
-> lists what was verified when). Values still marked **[TBV]** are not yet
+> **Status.** Matches firmware 0.12 and is bench-tested against 0.11 (13
+> lists what was verified when). The bus firmware update (7.6) is new in 0.12
+> and bench-tested, including a power cycle halfway. Values still marked **[TBV]** are not yet
 > measured and may change in version 1.0. Legacy behaviour follows the
 > Richwave RTC6715 / RX5808 that existing hosts rely on.
 
@@ -204,7 +205,7 @@ All registers are 20 bits. Writes to them are stored and read back as written
 | 0x08 | Receiver control 1 | 0x03F40 | Stored only |
 | 0x09 | Receiver control 2 | 0xB2018 | Stored only |
 | 0x0A | Power-down control | 0x10C13 | **Used** (4.2) |
-| 0x0B-0x0D | Reserved | 0 | Stored only |
+| 0x0B-0x0D | Reserved | 0 | Stored only (0x0C and 0x0D carry the image in bus-update mode, 7.6) |
 | 0x0E | Reserved in the RTC6715 | - | **EXT register** (section 7); read = identify |
 | 0x0F | State | 0 | **Write = reset/wake** (4.3) |
 
@@ -358,9 +359,9 @@ a sub-register number and a 16-bit value:
 | 0x1-0x8 | SLOT1_MHZ ... SLOT8_MHZ | 0 or 5180-5945 | Frequency of slot *n* in MHz (exact, no 2 MHz step); 0 = slot off. Takes effect at the next hop cycle. Moving an active slot to another frequency clears that slot's peak, latest reading and smoothing history: the first PEAKS interval after the write contains only readings at the new frequency (9.2). |
 | 0x9 | RSSI_PIN_SLOT | 1-8 | The slot whose RSSI drives the analog pin in multi-channel mode. Default 1. |
 | 0xA | GAIN | 0, or 1-83 | 0 = firmware default (51). 1-83 forces that receiver gain index. Lower values avoid overload with a quad very close to the receiver. |
-| 0xB | READ_SELECT | 0-3, 0x80 + n, or 0x83 + page × 256 | *n*: snapshot block *n* for the next frame, which must be its readout frame (section 8). 0x80 + *n*: re-arm the last snapshot for one more readout frame, without taking a new one (a retry that keeps a PEAKS interval intact). Block 3 is paged: 0x83 + (page << 8) arms that page of the same snapshot (9.4). |
+| 0xB | READ_SELECT | 0-4, 0x80 + n, or 0x83 + page × 256 | *n*: snapshot block *n* for the next frame, which must be its readout frame (section 8). 0x80 + *n*: re-arm the last snapshot for one more readout frame, without taking a new one (a retry that keeps a PEAKS interval intact). Block 3 is paged: 0x83 + (page << 8) arms that page of the same snapshot (9.4). |
 | 0xC | OPTIONS | bit field | Bit 0: smoothing (median of 3, 1 = on, default on). Others reserved, write 0. |
-| 0xD | UPDATE | 0xB007 or 0 | 0xB007: restart into firmware update mode (7.5). 0, in update mode: leave it (restart into RX5808 mode). Other values are ignored, so a stray write can't start an update. |
+| 0xD | UPDATE | 0xB007, 0xB108 or 0 | 0xB007: restart into Wi-Fi firmware update mode (7.5). 0xB108: restart into bus-update mode (7.6). 0, in either update mode: leave it (restart into RX5808 mode). Other values are ignored, so a stray write can't start an update. |
 | 0xE | SCAN | parameter | Band-scan setting: D15-D12 = parameter, D11-D0 = value (table below). |
 | 0xF | NOP | any | Does nothing |
 
@@ -404,9 +405,9 @@ A read of register 0x0E (section 5) returns:
 |---|---|
 | D19-D12 | 0xC5 (identify byte) |
 | D11-D8 | Protocol major version (0) |
-| D7-D0 | Protocol minor version (11 for this document) |
+| D7-D0 | Protocol minor version (12 for this document) |
 
-So version 0.11 returns **0xC500B** (0.9 returned 0xC5009). Match the
+So version 0.12 returns **0xC500C** (0.11 returned 0xC500B). Match the
 identify byte (`(value >> 12) == 0xC5`), not the whole word, and check the
 version only for the features it adds. A real RX5808 does not drive DATA; with
 a pull-up the host reads 0xFFFFF, and without one an undefined value that
@@ -448,7 +449,8 @@ reading INFO, and repeats steps 2-4.
 
 ### 7.5 Firmware update mode
 
-The receiver's firmware can be updated over Wi-Fi without unplugging it.
+The receiver's firmware can be updated over Wi-Fi without unplugging it. (A
+host that can fetch the image itself may use the bus instead: 7.6.)
 In **update mode** the C5 stops receiving and runs a Wi-Fi access point
 instead:
 
@@ -494,6 +496,138 @@ no-signal level (about 0.37 V).
 4. When INFO reports state 4 (done), or the C5 stops answering and comes
    back in RX5808 mode, read the new firmware version from INFO and apply
    the host's mode and settings again (7.4).
+
+### 7.6 Firmware update over the bus
+
+A host that has the image itself (for example, received over Bluetooth) can
+write it to the C5 over the same 3 wires, with no Wi-Fi. Available when INFO
+capability bit 6 is set (firmware 0.12 and later). The image is the
+release's `RX58_ESP32C5-firmware.bin`, not the merged image.
+
+**Entering:** EXT UPDATE = 0xB108. The C5 restarts into **bus-update mode**
+(0.6 s). INFO then reports mode 4, and block 4 below becomes
+readable. Block 4 tells the two update modes apart: in Wi-Fi update mode
+(7.5) it reads all ones. To go from one to the other, leave first.
+
+**Leaving:** EXT UPDATE = 0, or no write to 0x0C or 0x0D for 60 s (status
+reads don't count). The C5 restarts into RX5808 mode with its old firmware.
+Once state 5 is reached the new firmware is selected, and both are ignored.
+
+**Registers.** They act only in bus-update mode. In every other mode 0x0C and
+0x0D just store what is written, so a stray write can't change the flash.
+
+*Control*, address 0x0D: D19-D16 = op, D15-D0 = value.
+
+| Op | Name | Value | Accepted in state |
+|---|---|---|---|
+| 1 | SIZE_LO | image size in bytes, bits 0-15 | 0 |
+| 2 | SIZE_HI | image size, bits 16-31 | 0 |
+| 3 | CRC_LO | image CRC-32, bits 0-15 | 0 |
+| 4 | CRC_HI | image CRC-32, bits 16-31 | 0 |
+| 5 | BLOCK_START | block index, from 0 | 1, 3 |
+| 6 | BLOCK_COMMIT | CRC-16 of the block's bytes | 1, 3 |
+| 7 | FINISH | 0 | 1, 3 |
+| 8 | ABORT | 0 | all but 5 |
+
+Any op in another state is ignored. Ops 1-4 may come in any order; the C5
+checks the size once it has all four. The CRC-32 is the IEEE one, as zlib's
+`crc32()` (`123456789` gives 0xCBF43926). The CRC-16 is that of section 8.
+
+*Data*, address 0x0C: D15-D0 = the next two image bytes, the first one in
+D7-D0. D19-D16 = 0; words with other values there are ignored.
+
+**Blocks** are 4096 bytes (2048 data words). The last one is shorter:
+size - index × 4096 bytes. If that is odd, the high byte of the last data
+word is ignored. The CRC-16 covers the real bytes only.
+
+**Status: block 4 (16 bytes)**, read with READ_SELECT = 4 (section 8):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | 0xC5 |
+| 1 | 1 | State (below) |
+| 2 | 1 | Error (below) |
+| 3 | 1 | 0 |
+| 4 | 4 | Bytes written to flash |
+| 8 | 2 | Next expected block index (after the last block: the number of blocks) |
+| 10 | 4 | 0 |
+| 14 | 2 | CRC-16 |
+
+| State | Meaning | What the host does |
+|---|---|---|
+| 0 | Waiting for size and CRC-32 | Ops 1-4 |
+| 1 | Ready for a block | Send the next expected block, or FINISH after the last |
+| 2 | Writing flash | Only status reads until the state changes |
+| 3 | Last block (or FINISH) rejected, nothing written | Send the next expected block again |
+| 4 | Verifying the image | Only status reads |
+| 5 | Done: the new firmware is selected. Held for 1.5 s, then the C5 restarts | Wait for the restart |
+| 6 | Failed | ABORT to start over, or leave |
+
+| Error | Meaning |
+|---|---|
+| 0 | None |
+| 1 | Size zero, or larger than the firmware slot (3 MB) |
+| 2 | Could not start writing flash |
+| 3 | Flash write or read error |
+| 4 | Block rejected: CRC-16, number of data words, index past the expected one, no BLOCK_START, or FINISH before the last block |
+| 5 | The image in flash doesn't match the CRC-32 |
+| 6 | Not a valid image: other chip, other project, merged image, or damaged |
+| 7 | Reserved (timeout). Never reported: a timeout restarts the C5 |
+
+**Sequence:**
+
+1. Check INFO capability bit 6. Write EXT UPDATE = 0xB108. Wait about 1 s,
+   then read INFO until it reports mode 4 and block 4 until it reports state 0.
+2. Write ops 1-4. Read the status: state 1, or 6 with error 1.
+3. For each block: BLOCK_START (index), the data words in order,
+   BLOCK_COMMIT (CRC-16). Then read the status every few ms until the state
+   is no longer 2. The block is in flash when the next expected index has
+   advanced. On state 3, or if the index has not advanced, send the block
+   again from BLOCK_START.
+4. After the last block, FINISH. The C5 reads the image back and checks its
+   CRC-32 and its built-in hash. Read the status until state 5 (or 6).
+5. The C5 restarts into the new firmware, in RX5808 mode. Read the firmware
+   version from INFO and apply the host's mode and settings again (7.4).
+
+**Retries are safe.** A block whose index was already written is accepted and
+ignored, without an error. A lost BLOCK_START, data word or BLOCK_COMMIT can
+only cause a rejected or unfinished block, never a wrong one.
+
+**ABORT** drops the update and returns to state 0. While flash is being
+written or verified it takes effect when that step ends, so read the status
+until state 0.
+
+**Flash writes and the bus.** In this mode the C5 handles the bus from RAM and
+answers status reads while it writes flash (bench: 17,408 reads during flash
+writes, none failed). If a status read does fail its CRC, repeat it. Send
+nothing else in states 2 and 4: control and data writes other than ABORT are
+ignored.
+
+**Frame gap: keep SELECT high for at least 20 µs between the frames of a
+block.** A long stream needs more than the 10 µs of section 3. On the bench
+every block arrived at 15 µs and above, at 1 and 4 MHz; at 10-12 µs frames
+were lost and nearly every block was rejected.
+
+**If it goes wrong,** the old firmware stays: it is replaced as the one to
+start only after the whole image has been verified. A power cycle before
+state 5 starts the old firmware. After an update, a new firmware that fails
+before its first RSSI readings is dropped at the next restart, as with the
+Wi-Fi update (7.5).
+
+**INFO in bus-update mode:** mode 4 and flags bit 1 set, as in 7.5. Byte 10 is
+0 waiting for size and CRC, 2 receiving, 3 verifying, 4 done, 0xFF failed
+(1 is not used); bytes 12-13 are the progress. The RSSI pin holds the
+no-signal level.
+
+**Timing** (measured at 1 MHz with 20 µs gaps, a 1.03 MB image of 252 blocks):
+
+| | Value |
+|---|---|
+| EXT UPDATE = 0xB108 to state 0 | 0.6 s |
+| Sending one block (2050 frames of 32 clocks) | 111 ms |
+| BLOCK_COMMIT to state 1 (4 KB flash erase and write) | 68 ms, worst 78 ms. Flash slows with age: allow 1 s |
+| FINISH to state 5 | 0.7 s |
+| Whole image, bus and flash time | about 45 s |
 
 ---
 
@@ -557,7 +691,7 @@ discard a block whose CRC does not match, and may read it again (see above).
 | 0 | 1 | 0xC5 (identify) |
 | 1 | 1 | Protocol major version |
 | 2 | 1 | Protocol minor version |
-| 3 | 1 | Capabilities: bit 0 video, bit 1 multi-channel, bit 2 fast readout, bit 3 legacy read-back, bit 4 firmware update (7.5), bit 5 band scan (9.4) |
+| 3 | 1 | Capabilities: bit 0 video, bit 1 multi-channel, bit 2 fast readout, bit 3 legacy read-back, bit 4 firmware update over Wi-Fi (7.5), bit 5 band scan (9.4), bit 6 firmware update over the bus (7.6) |
 | 4 | 2 | Firmware version (major × 256 + minor) |
 | 6 | 1 | Current mode (0 RX5808, 1 multi-channel, 2 video, 3 band scan, 4 update). 0 after every power-on (7.4). |
 | 7 | 1 | Flags: bit 0 powered down, bit 1 tuning or mode switch in progress (RSSI not valid; always set in update mode), bit 2 receiver overload seen since the last INFO read |
@@ -640,7 +774,7 @@ Outside band-scan mode, and for a page past the last, the readout reads as
 | 6 | 1 | STEP, MHz |
 | 7 | 1 | Bins on this page (26, fewer on the last page) |
 | 8 | 1 | Complete passes over the whole range in this interval (stops at 255) |
-| 9 | 1 | Flags: bit 0 readings were missed (the range or mode changed in this interval, so not every bin covers it all), bit 1 a reading clipped somewhere in the interval, bit 2 first snapshot since band-scan mode was entered |
+| 9 | 1 | Flags: bit 0 readings were missed (the range or mode changed in this interval, so not every bin covers it all), bit 1 a reading somewhere in the interval clipped even at the lowest retry gain (see "Strong signals" below), bit 2 first snapshot since band-scan mode was entered |
 | 10 + 2k | 1 | Bin *k*: peak |
 | 11 + 2k | 1 | Bin *k*: mean |
 | 62 | 2 | CRC-16 over bytes 0-61 |
@@ -653,7 +787,7 @@ the last (on the last page) read 0.
 The noise floor reads about **count 10-20** (about -52 dB on this scale)
 with the narrow bins below. A strong signal tops out at 255 (+8.75 dB),
 just under where the receiver clips at the default gain (+9 dB, 10.2).
-Flags bit 1 tells you whether it did. The mean is taken over the dB
+The mean is taken over the dB
 values, the peak is the highest single reading. Readings are not smoothed
 (one bin is revisited only once per pass). Measured: floor count 13-15
 (about -51.5 dB); a VTX on 5732 MHz read within 1.5 dB of the RSSI meter.
@@ -673,7 +807,32 @@ the power in a 32-point Hann-window DFT bin at the bin frequency:
   Wide signals and the noise floor read about 6 dB lower, because the RSSI
   meter's bin is 4 times wider (15 MHz).
 - The other image of the mixer (20 MHz below the bin) is rejected by about
-  38 dB, so a very strong transmitter can show a weak echo 20 MHz away.
+  38 dB, so a very strong transmitter showed a weak echo 20 MHz above it
+  in firmware 0.11. From 0.11.1 the scan removes it (see below).
+
+**Strong signals (firmware 0.11.1).** A snapshot is tens of MHz wide, so a
+close transmitter tens of MHz away from a bin is still inside that bin's
+snapshot. If it overloads the receiver (samples clip), the distortion
+puts false energy into the bin. Firmware 0.11 showed this as a one-sided
+hump around a close VTX, ending in a cliff 20-30 MHz above it, with a
+notch 10 MHz below it. From 0.11.1 a bin whose snapshot clipped is measured
+again at a lower gain, 15 steps (about 15 dB) at a time, down to gain index
+21 at most three times, and the last reading is kept. Readings stay
+input-referred (10.2), so the level does not change with the retry gain.
+Only band-scan mode does this; RX5808 and multi-channel readings are not
+affected. Flags bit 1 is set only when a bin still clipped at the lowest
+retry gain: those bins may still read high.
+
+**Image echo (firmware 0.11.1).** A bin that shows a signal (about 4 dB
+over the floor) is measured again with the receiver tuned 10 MHz *above*
+it when the bins about 20 MHz below it read at least 25 dB higher in the
+same pass, or lie below START. Tuned above, the image falls 20 MHz above
+the bin instead; a real signal reads the same either way, an echo only one
+way, so the lower reading is kept.
+
+Each retry or recheck adds about one bin time (0.156 ms), and only bins
+near a strong signal get them, so a pass is a little slower only while one
+is present. **[TBV]** on the bench with a close VTX.
 
 **Timing** (11): 0.156 ms per bin (6,400 bins/s measured), so a 383-bin
 pass takes 60 ms. INFO bytes 12-13 give bin readings per second. A host that polls at
@@ -801,7 +960,8 @@ depend on VTX power, orientation and gate geometry.
    carry on as before.
 3. Optionally read block 0 (INFO) to learn capabilities and firmware version.
    Check the capability bits (9.1) before using a feature: bit 5 = band
-   scan (0.11 and later), bit 4 = firmware update mode.
+   scan (0.11 and later), bit 4 = firmware update over Wi-Fi, bit 6 =
+   firmware update over the bus (0.12 and later).
 
 ### 12.2 Single-pilot timing (unchanged hosts)
 
@@ -906,7 +1066,7 @@ Check a new host against this list before debugging anything else.
 7. **Every power-on starts in RX5808 mode.** Request your mode after
    detection, confirm it in INFO, and do it again whenever PEAKS seq
    restarts at 1 or INFO shows another mode (7.4).
-8. **Update mode is INFO mode 4** (7.5). The receiver gets there by EXT
+8. **Update mode is INFO mode 4** (7.5; also the bus update, 7.6). The receiver gets there by EXT
    UPDATE or by four power-ons each within 5 s of the last, so a timer
    that is power-cycled quickly can put it there. MODE writes are ignored
    until it leaves by itself. Show the user that state; don't keep
@@ -967,6 +1127,8 @@ Compare the logged frames with what the host meant to send:
 | 0.9.9 | 2026-10-23 | 10.3 measured instead of computed: without the antenna the receiver responds within about 2-3 ft at 25 mW (0.50 V at 24 in, 0.77 V at 2 in) and does not clip at 600 mW (0.65 V at 10 ft, 0.98 V at 6 in). A second quad 4 in away on an adjacent channel costs the timed quad about 2 dB. No interface change. |
 | 0.10 | 2026-12-15 | Firmware update over Wi-Fi (7.5): EXT UPDATE (sub 0xD), or three quick power-ons for legacy hosts. INFO: capability bit 4, mode 3 (update) with state and progress. Identify is now 0xC500A; hosts should match the 0xC5 byte only. |
 | 0.11 | 2026-12-15 | Band-scan mode (EXT MODE = 3, 7.2): the C5 sweeps a range of 1 MHz-grid bins (default 5181-5945 MHz, 2 MHz steps) with a narrow 32-point meter (about 3.75 MHz per bin), set by the new SCAN parameter register (sub 0xE). Block 3 (9.4) returns per-bin peak and mean as 64-byte CRC'd pages; READ_SELECT carries a page number in bits 8-14 (section 8). Capability bit 5. Update mode moves to INFO mode 4 (it was 3 in 0.10), and the legacy-host trigger needs four quick power-ons instead of three (fewer accidental entries on USB-powered receivers). Multi-channel fix: a slot whose frequency changes starts empty, and the first PEAKS interval after the change holds only readings at the new frequency (9.2). Identify is now 0xC500B. |
+| 0.11.2 | 2026-12-18 | Firmware 0.11.1, band-scan mode only (9.4, "Strong signals"): a bin whose snapshot clipped is measured again at lower gain (15 steps at a time, down to 21, at most three retries), removing the false hump, cliff and notch a close VTX caused. A bin that may be the mixer-image echo of a strong signal 20 MHz below it is measured again with the receiver tuned above it, and the lower reading kept. Flags bit 1 now means a bin still clipped at the lowest retry gain. RX5808 and multi-channel modes, the register map, block layouts and identify (0xC500B) are unchanged. |
+| 0.12 | 2026-12-19 | Firmware update over the bus (7.6): EXT UPDATE = 0xB108, control register 0x0D and data register 0x0C (in bus-update mode only), status block 4, INFO capability bit 6. Everything else, including the Wi-Fi update, is unchanged. Identify is now 0xC500C. |
 | 0.11.1 | 2026-12-17 | Documentation only, no firmware or interface change. New 3.3 edge timing: DATA setup and hold >= 125 ns around CLOCK rising, and hosts using an SPI peripheral must send 32-clock write frames (a 25-bit ESP32-C6 SPI transfer lost D19 on every frame, found with FPVRacePlus). New 12.6 host checklist, 12.7 debugging a host from the receiver's console, 12.8 tested host setups. This document is now the single host reference; the status note no longer says it predates the firmware. |
 
 ---

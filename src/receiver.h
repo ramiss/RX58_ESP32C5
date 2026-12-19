@@ -11,7 +11,7 @@
 #include "esp_err.h"
 #include "regs.h"
 
-#define RX_FW_VERSION      0x000B     // 0.11 (INFO bytes 4-5)
+#define RX_FW_VERSION      0x000C     // 0.12 (INFO bytes 4-5)
 // Forced RX gain index.  With the antenna fitted, 51 keeps the receiver's
 // sensitivity (within 1 dB of 60: its noise floor falls with the gain down to
 // ~51) and leaves ~9 dB of headroom above where a real RX5808 saturates
@@ -36,7 +36,7 @@ typedef struct {
         uint8_t clip;
         uint16_t mn, mx;              // RX5808 mode: snapshot spread in the reading
     } r[REGS_SLOTS];
-    uint8_t snaps;                    // RX5808 mode: snapshots in the reading
+    uint8_t snaps;                    // RX5808 mode: snapshots in the reading; scan: bins read
     bool failed, reforced, retuned;   // a snapshot failed, gain re-forced, first after a retune
     uint16_t mhz;                     // RX5808 mode: tuned frequency
     uint32_t since_tune_us;

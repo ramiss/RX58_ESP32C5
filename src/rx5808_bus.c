@@ -74,7 +74,10 @@ static unsigned s_bit, s_out;
 static uint32_t s_word, s_value, s_t_last, s_slow_cycles;
 static bool s_skip_fall, s_driving;
 
-static inline void clk_irq(gpio_int_type_t type)
+// IRAM_ATTR on these too: the GPIO interrupt runs while flash is busy, and
+// "static inline" alone left drive() in flash (a legacy read during a flash
+// write would have crashed; found 2026-12-19).
+static inline IRAM_ATTR void clk_irq(gpio_int_type_t type)
 {
     gpio_ll_set_intr_type(&GPIO, BUS_PIN_CLK, type);
     gpio_ll_clear_intr_status(&GPIO, 1u << BUS_PIN_CLK);
@@ -82,7 +85,7 @@ static inline void clk_irq(gpio_int_type_t type)
     else gpio_ll_intr_enable_on_core(&GPIO, 0, BUS_PIN_CLK);
 }
 
-static inline void data_irq(bool on)
+static inline IRAM_ATTR void data_irq(bool on)
 {
     gpio_ll_set_intr_type(&GPIO, BUS_PIN_DATA, on ? GPIO_INTR_POSEDGE : GPIO_INTR_DISABLE);
     gpio_ll_clear_intr_status(&GPIO, 1u << BUS_PIN_DATA);
@@ -90,7 +93,7 @@ static inline void data_irq(bool on)
     else gpio_ll_intr_disable(&GPIO, BUS_PIN_DATA);
 }
 
-static inline void drive(int level)
+static inline IRAM_ATTR void drive(int level)
 {
     gpio_ll_set_level(&GPIO, BUS_PIN_DATA, level);
     if (!s_driving) {
@@ -99,7 +102,7 @@ static inline void drive(int level)
     }
 }
 
-static inline void release(void)
+static inline IRAM_ATTR void release(void)
 {
     gpio_ll_output_disable(&GPIO, BUS_PIN_DATA);
     s_driving = false;
@@ -249,11 +252,15 @@ requeue:
     if (spi_slave_queue_trans_isr(SPI2_HOST, t) != ESP_OK) s_st.overruns++;
 }
 
-esp_err_t bus_init(void)
+esp_err_t bus_init(bool flash_safe)
 {
     const spi_bus_config_t bus = {
         .mosi_io_num = BUS_PIN_DATA, .miso_io_num = -1, .sclk_io_num = BUS_PIN_CLK,
         .quadwp_io_num = -1, .quadhd_io_num = -1,
+        // Level 2: ahead of the tick and USB interrupts. At level 1 they
+        // delayed it enough to lose ~5 of 2050 frames in a long stream with
+        // 15 us gaps (bench, 2026-12-19).
+        .intr_flags = flash_safe ? ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL2 : 0,
     };
     const spi_slave_interface_config_t slv = {
         .spics_io_num = BUS_PIN_SEL,

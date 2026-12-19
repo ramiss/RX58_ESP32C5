@@ -12,6 +12,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #define UPDATER_PASSWORD   "rx58update"
 #define UPDATER_TIMEOUT_S  600        // no upload for 10 min: back to the receiver
@@ -27,8 +29,13 @@
 // capture lane.)
 bool updater_boot_check(void);
 
-// Restart into update mode. The caller stops the radio first.
-void updater_restart_into(void) __attribute__((noreturn));
+// The last run asked for bus-update mode (src/bus_update.c). Call before
+// bus_init() and before updater_boot_check(), which clears the request.
+bool updater_bus_requested(void);
+
+// Restart into update mode: over Wi-Fi, or over the bus (src/bus_update.c).
+// The caller stops the radio first.
+void updater_restart_into(bool bus) __attribute__((noreturn));
 
 // The receiver is working (first readings): keep a freshly updated image
 // (rollback, sdkconfig.defaults). Cheap after the first call.
@@ -37,3 +44,15 @@ void updater_mark_valid(void);
 // Update mode. Expects bus_init() done and the USB console driver installed.
 // Never returns: it restarts into the receiver when done, cancelled or idle.
 void updater_main(void) __attribute__((noreturn));
+
+// ---- Shared with bus-update mode (src/bus_update.c) ----
+
+// Start of an image (its first block): NULL if it is this firmware's
+// application image, else why not.
+const char *updater_check_image(const uint8_t *b, size_t n, size_t total);
+// INFO byte 10 in update mode (datasheet 9.1).
+enum { UPD_WAITING = 0, UPD_CONNECTED = 1, UPD_RECEIVING = 2, UPD_VERIFYING = 3, UPD_DONE = 4, UPD_ERROR = 0xFF };
+// INFO (block 0) in update mode, 16 bytes; progress 0-1000. RAM only.
+size_t updater_info_block(uint8_t *b, uint8_t state, uint16_t progress);
+// CRC-16/CCITT-FALSE, as the receiver's blocks (datasheet 8). RAM only.
+uint16_t updater_crc16(const uint8_t *p, size_t n);

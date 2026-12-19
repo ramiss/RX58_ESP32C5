@@ -29,7 +29,11 @@ typedef struct {
 } bus_frame_t;
 
 // Bring the slave up (no radio needed: call before Wi-Fi starts).
-esp_err_t bus_init(void);
+// flash_safe: bus-update mode (src/bus_update.c). The SPI interrupt then also
+// runs while flash is being written, so no frame is lost; everything it
+// calls (block builder, regs callbacks) must be in RAM. It also runs ahead of
+// the tick and USB interrupts, for long streams of frames.
+esp_err_t bus_init(bool flash_safe);
 
 // Fast readout (datasheet 8): the builder fills buf (BUS_BLOCK_MAX bytes)
 // for the READ_SELECT value `select` (block in bits 0-6, READ_REARM, page in
